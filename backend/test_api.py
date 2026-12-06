@@ -1,0 +1,186 @@
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from .main import create_app
+
+
+def packet(sequence=10, age=0, boot_id="boot-a"):
+    return {
+        "device_id": "qa-esp32", "boot_id": boot_id, "firmware_version": "qa-1", "sequence": sequence,
+        "timestamp": (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat(),
+        "source": "HARDWARE", "imu_thigh": {"connected": None}, "imu_shin": {"connected": False}, "angle": None,
+        "fsr": {
+            "heel": {"status": "ok", "raw": 123, "voltage_v": 0.015375},
+            "medial_forefoot": {"status": "missing"}, "lateral_forefoot": {"status": "missing"},
+            "toe": {"status": "invalid"},
+        },
+    }
+
+
+class ApiTest(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "test.sqlite3"
+        self.client = self.enterContext(TestClient(create_app(self.path, stale_seconds=5, telemetry_token="qa", plan_token="editor")))
+        self.headers = {"X-KneeCare-Token": "qa"}
+
+    def test_validation_and_connection(self):
+        self.assertEqual(self.client.get("/api/health").json(), {"status": "ok"})
+        self.assertEqual(self.client.get("/api/device/status").json()["state"], "disconnected")
+        data = packet()
+        self.assertEqual(self.client.post("/api/telemetry", json=data).status_code, 401)
+        self.assertEqual(self.client.post("/api/telemetry", json=data, headers=self.headers).status_code, 202)
+        self.assertEqual(self.client.post("/api/telemetry", json=data, headers=self.headers).status_code, 409)
+        self.assertEqual(self.client.post("/api/telemetry", json=packet(9), headers=self.headers).status_code, 409)
+        self.assertEqual(self.client.post("/api/telemetry", json=packet(0, boot_id="boot-b"), headers=self.headers).status_code, 202)
+        status = self.client.get("/api/device/status").json()
+        self.assertEqual(status["state"], "connected")
+        self.assertEqual(status["packet"]["boot_id"], "boot-b")
+        self.assertIsNone(status["packet"]["fsr"]["toe"]["raw"])
+
+    def test_stale_and_invalid_sensor_data(self):
+        old = packet(age=10)
+        self.assertEqual(self.client.post("/api/telemetry", json=old, headers=self.headers).status_code, 202)
+        self.assertEqual(self.client.get("/api/device/status").json()["state"], "stale")
+        for patch in [
+            {"angle": {"degrees": 30, "algorithm": "relative_sagittal_v1", "validation": "unvalidated"}},
+            {"imu_thigh": {"connected": True}}, {"timestamp": "2026-11-29T00:00:00"},
+            {"fsr": {"heel": {"status": "ok"}}},
+        ]:
+            self.assertEqual(self.client.post("/api/telemetry", json={**packet(11), **patch}, headers=self.headers).status_code, 422)
+        self.assertEqual(self.client.post("/api/telemetry", json=packet(11, age=-60), headers=self.headers).status_code, 422)
+
+    def test_plan_validation(self):
+        assignment = {"id": "extension", "name": "Extension", "min": 40, "max": 60, "reps": 3, "hold": 1, "rest": 0, "instructions": "Demo"}
+        good = {"source": "DEMO", "assignments": [assignment]}
+        self.assertEqual(self.client.put("/api/plans", json=good).status_code, 200)
+        self.assertEqual(self.client.get("/api/plans").json()["assignments"][0]["reps"], 3)
+        self.assertEqual(self.client.get("/api/plans?source=HARDWARE").json()["assignments"], [])
+        hardware = {**good, "source": "HARDWARE"}
+        self.assertEqual(self.client.put("/api/plans", json=hardware).status_code, 403)
+        self.assertEqual(self.client.put("/api/plans", json=hardware, headers={"X-KneeCare-Plan-Token": "editor"}).status_code, 200)
+        self.assertEqual(self.client.put("/api/plans", json={"source": "DEMO", "assignments": [{**assignment, "reps": -1}]}).status_code, 422)
+
+    def test_session_and_measurements_persist_and_are_source_filtered(self):
+        now = datetime.now(timezone.utc).isoformat()
+        sample = {"timestamp": now, "angle": 44, "pressure": []}
+        event = {"time": now, "severity": "Info", "title": "Session ended", "description": "Ended early", "source": "DEMO"}
+        record = {"id": "qa-session", "assignmentId": "slide", "date": now, "exercise": "Heel slide",
+                  "completed": 1, "prescribed": 2, "peak": 44, "source": "DEMO", "duration": 5.5,
+                  "outcome": "ended early", "measurements": [sample], "events": [event]}
+        self.assertEqual(self.client.post("/api/sessions", json={**record, "outcome": "target met"}).status_code, 422)
+        for _ in range(2):
+            self.assertEqual(self.client.post("/api/sessions", json=record).status_code, 201)
+        self.assertEqual(self.client.post("/api/sessions", json={**record, "completed": 0}).status_code, 409)
+        with TestClient(create_app(self.path)) as restarted:
+            self.assertEqual(restarted.get("/api/sessions?source=HARDWARE").json(), [])
+            self.assertEqual(restarted.get("/api/sessions").json()[0]["completed"], 1)
+            self.assertEqual(restarted.get("/api/sessions/qa-session/measurements").json()[0]["angle"], 44)
+            self.assertEqual(len(restarted.get("/api/events").json()), 1)
+            self.assertEqual(restarted.get("/api/sessions/unknown").status_code, 404)
+
+
+
+    def test_restart_requires_fresh_telemetry_and_ignores_test_packets(self):
+        self.assertEqual(self.client.post("/api/telemetry", json=packet(), headers=self.headers).status_code, 202)
+        with TestClient(create_app(self.path)) as restarted:
+            status = restarted.get("/api/device/status").json()
+            self.assertEqual(status["state"], "stale")
+            self.assertIn("API startup", status["reason"])
+            self.assertEqual(status["packet"]["sequence"], 10)
+            self.assertIsNotNone(status["last_seen"])
+            test = {**packet(11), "test": True}
+            self.assertEqual(restarted.post("/api/telemetry", json=test).json(), {"accepted": True, "test": True})
+            self.assertEqual(restarted.get("/api/device/status").json()["state"], "stale")
+            self.assertEqual(restarted.post("/api/telemetry", json=packet(11)).status_code, 202)
+            self.assertEqual(restarted.get("/api/device/status").json()["state"], "connected")
+
+    def test_calibration_validation(self):
+        vector = {"x": 0, "y": 0, "z": 9.8}
+        imu = {"connected": True, "accel_m_s2": vector, "gyro_deg_s": vector}
+        good = {**packet(), "imu_thigh": imu, "imu_shin": imu,
+                "angle": {"degrees": 30, "algorithm": "relative_sagittal_v1", "validation": "unvalidated"},
+                "calibration": {"imu": "calibrated", "fsr": "uncalibrated", "progress": 100}}
+        self.assertEqual(self.client.post("/api/telemetry", json=good, headers=self.headers).status_code, 202)
+        for bad in [
+            {**good, "calibration": {"imu": "collecting", "fsr": "uncalibrated", "progress": 50}},
+            {**good, "imu_thigh": {"connected": False}},
+            {**good, "fsr": {**good["fsr"], "toe": {"status": "missing", "contact": True}}},
+        ]:
+            self.assertEqual(self.client.post("/api/telemetry", json=bad, headers=self.headers).status_code, 422)
+
+    def test_firmware_payload_with_both_imus_missing(self):
+        missing_imu = {"connected": False, "error": "not_detected"}
+        missing_fsr = {"status": "missing", "error": "adc_path_disabled"}
+        payload = {
+            **packet(),
+            "firmware_version": "0.2.0",
+            "test": False,
+            "imu_thigh": missing_imu,
+            "imu_shin": missing_imu,
+            "angle": None,
+            "calibration": {"imu": "uncalibrated", "fsr": "uncalibrated", "progress": 0},
+            "adc": None,
+            "alert": None,
+            "diagnostic": "Confirm and select the FSR ADC path",
+            "fsr": {key: missing_fsr for key in ("heel", "medial_forefoot", "lateral_forefoot", "toe")},
+        }
+        response = self.client.post("/api/telemetry", json=payload, headers=self.headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        status = self.client.get("/api/device/status").json()
+        self.assertEqual(status["state"], "connected")
+        received = status["packet"]
+        self.assertEqual(received["device_id"], payload["device_id"])
+        self.assertEqual(received["sequence"], payload["sequence"])
+        self.assertIsNone(received["angle"])
+        for key in ("imu_thigh", "imu_shin"):
+            self.assertFalse(received[key]["connected"])
+            self.assertEqual(received[key]["error"], "not_detected")
+            self.assertIsNone(received[key]["accel_m_s2"])
+            self.assertIsNone(received[key]["gyro_deg_s"])
+        self.assertTrue(all(channel["status"] == "missing" for channel in received["fsr"].values()))
+
+    def test_extended_firmware_payload(self):
+        imu = {"connected": True, "error": None, "accel_m_s2": {"x": 0, "y": 0, "z": 9.80665},
+               "gyro_deg_s": {"x": 0, "y": 0, "z": 0}}
+        payload = {**packet(), "test": False, "firmware_version": "0.2.0", "imu_thigh": imu, "imu_shin": imu,
+                   "angle": {"degrees": 46, "algorithm": "relative_sagittal_v1", "validation": "unvalidated"},
+                   "calibration": {"imu": "calibrated", "fsr": "calibrated", "progress": 100},
+                   "adc": "ads1115", "diagnostic": None, "alert": "above_angle_threshold"}
+        payload["fsr"]["heel"] = {"status": "ok", "error": None, "raw": 1600, "voltage_v": .2,
+                                  "calibration": "calibrated", "baseline_v": .04, "adjusted_v": .16, "contact": True}
+        response = self.client.post("/api/telemetry", json=payload, headers=self.headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        status = self.client.get("/api/device/status").json()
+        self.assertEqual(status["state"], "connected")
+        self.assertEqual(status["packet"]["alert"], "above_angle_threshold")
+        self.assertTrue(status["packet"]["fsr"]["heel"]["contact"])
+
+    def test_exact_firmware_encoder(self):
+        import shutil
+        import subprocess
+
+        compiler = shutil.which("g++")
+        if compiler is None:
+            self.skipTest("g++ is needed for the portable firmware encoder fixture")
+        fixture = Path(__file__).resolve().parents[1] / "firmware" / "test_packet.cpp"
+        executable = Path(self.directory.name) / "packet.exe"
+        subprocess.run([compiler, "-std=c++17", str(fixture), "-o", str(executable)], check=True)
+        try:
+            payload = subprocess.check_output([str(executable)])
+        except OSError as error:
+            if getattr(error, "winerror", None) != 4551:
+                raise
+            self.skipTest("Windows Application Control blocked execution of the compiled fixture")
+        response = self.client.post("/api/telemetry", content=payload,
+                                    headers={**self.headers, "Content-Type": "application/json"})
+        self.assertEqual(response.status_code, 202, response.text)
+        status = self.client.get("/api/device/status").json()
+        self.assertEqual(status["state"], "connected")
+        self.assertEqual(status["packet"]["calibration"]["imu"], "calibrated")
+        self.assertTrue(status["packet"]["fsr"]["heel"]["contact"])

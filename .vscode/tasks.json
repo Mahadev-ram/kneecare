@@ -1,0 +1,19 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "KneeCare: Diagnose ESP32 serial connection",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/connect-esp32.ps1"],
+      "problemMatcher": []
+    },
+    {
+      "label": "KneeCare: Serial Monitor (115200)",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/connect-esp32.ps1", "-Monitor"],
+      "problemMatcher": []
+    }
+  ]
+}
