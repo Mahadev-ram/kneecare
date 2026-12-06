@@ -1,0 +1,200 @@
+import { useState } from 'react'
+import { Link } from 'react-router'
+import { AngleChart, Trend } from './charts'
+import { library } from './demo'
+import { ExerciseDemo } from './exercise-demo'
+import { hardwareAngle, imuAccelerationX, regions, request, sensorKeys } from './hardware'
+import { EventList, PressureBars } from './overview'
+import type { Assignment, Session } from './model'
+import { sessionsCsv } from './records'
+import { automaticCounting, validPlan } from './session-engine'
+import { useWorkspace } from './workspace-context'
+
+function ExerciseLibrary() {
+  const [query, setQuery] = useState('')
+  const { plan, mode } = useWorkspace()
+  const results = library.filter(item => (item.name + ' ' + item.instructions).toLowerCase().includes(query.trim().toLowerCase()))
+  return <><label className="search-label">Search exercises<input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search by exercise name" /></label>
+    {results.length ? <div className="dashboard-grid">{results.map(item => {
+      const assigned = plan.find(row => row.id === item.id)
+      return <section className="panel" key={item.id}><h2>{item.name}</h2><p>{item.instructions}</p>
+        <ExerciseDemo id={item.id} name={item.name} />
+        {!automaticCounting(item.id) && <p className="muted">Automatic counting unavailable for this movement.</p>}
+        <small className="muted">Example requiring clinician approval · {assigned ? 'Assigned in ' + mode : 'Unassigned'}</small>
+        {assigned && <p>{assigned.min}–{assigned.max}° · {assigned.reps} reps · {assigned.hold}s hold · {assigned.rest}s rest</p>}
+        {assigned && <Link className="text-link" to={'/session?exercise=' + item.id}>Select for session</Link>}
+      </section>
+    })}</div> : <p className="muted">No exercises match this search.</p>}</>
+}
+
+const fields = [
+  ['min', 'Minimum angle (°)'], ['max', 'Maximum angle (°)'], ['reps', 'Repetitions'],
+  ['hold', 'Hold (seconds)'], ['rest', 'Rest (seconds)'],
+] as const
+
+function PlanEditor() {
+  const { plan, mode, savePlan, sessionActive } = useWorkspace()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState<Assignment[]>([])
+  const [error, setError] = useState('')
+  const [candidate, setCandidate] = useState('')
+  const [token, setToken] = useState('')
+  const [saving, setSaving] = useState(false)
+  const available = library.filter(row => !draft.some(item => item.id === row.id))
+  function add() {
+    const exercise = available.find(item => item.id === candidate) ?? available[0]
+    if (exercise) setDraft([...draft, { ...exercise, min: NaN, max: NaN, reps: NaN, hold: NaN, rest: NaN, completed: 0 }])
+    setCandidate('')
+  }
+  return <section className="panel"><h2>{mode === 'DEMO' ? 'Foundation mobility · DEMO' : 'Local hardware plan'}</h2>
+    <p className="muted">{mode === 'DEMO' ? 'Illustrative targets and exercises require clinician approval for real use.' : 'Enter targets supplied by the treating clinician. Saving requires the local administrator token.'}</p>
+    {editing ? <form onSubmit={async event => {
+      event.preventDefault()
+      if (!draft.every(row => validPlan({ min: row.min, max: row.max, reps: row.reps, hold: row.hold, rest: row.rest }))) {
+        setError('Enter an angle range at least 2° wide within 0–180°, 1–250 whole repetitions, hold 0–120 s, and rest 0–600 s.')
+        return
+      }
+      if (saving) return
+      setSaving(true)
+      try {
+        await savePlan(draft, token)
+        setToken('')
+        setEditing(false)
+      } catch {
+        setError('Could not save the hardware plan. Check the backend connection and administrator token.')
+      } finally { setSaving(false) }
+    }}>
+      {draft.map(item => <fieldset key={item.id} className="plan-fields"><legend>{item.name}</legend>
+        <div className="plan-grid">{fields.map(([key, label]) => <label key={key}>{label}<input type="number" step={key === 'reps' ? '1' : 'any'}
+          value={Number.isFinite(item[key]) ? item[key] : ''} onChange={event => {
+            const value = event.currentTarget.valueAsNumber
+            setDraft(previous => previous.map(row => row.id === item.id ? { ...row, [key]: value } : row))
+          }} /></label>)}</div><button type="button" className="secondary" onClick={() => setDraft(draft.filter(row => row.id !== item.id))}>Remove {item.name}</button>
+      </fieldset>)}
+      {available.length > 0 && <div className="add-exercise"><label>Add an exercise<select value={candidate || available[0].id} onChange={event => setCandidate(event.target.value)}>{available.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
+        <button type="button" className="secondary" onClick={add}>Add exercise</button></div>}
+      {mode === "HARDWARE" && <label>Administrator token<input type="password" autoComplete="off" required value={token} onChange={event => setToken(event.target.value)} /></label>}
+      {error && <p role="alert" className="muted">{error}</p>}
+      <div className="actions"><button type="submit" className="primary" disabled={saving}>Save plan</button><button type="button" className="secondary" disabled={saving} onClick={() => { setEditing(false); setToken("") }}>Cancel editing</button></div>
+    </form> : <>
+      {!plan.length && <p className="muted">No exercises assigned.</p>}
+      {plan.map(item => <div className="data-row" key={item.id}><div><strong>{item.name}</strong><small>{item.min}–{item.max}° target · {item.hold}s hold · {item.rest}s rest</small></div><span className="badge neutral">{item.reps} reps</span></div>)}
+      <div className="actions"><button className="secondary" disabled={sessionActive} onClick={() => { setDraft(plan); setError(''); setEditing(true) }}>Edit plan</button><Link className="text-link" to="/session">Open live session</Link></div>
+      {sessionActive && <small>End or cancel the active session before editing targets.</small>}
+    </>}
+  </section>
+}
+
+function Progress() {
+  const { records, mode, pending, now } = useWorkspace()
+  const [days, setDays] = useState(0)
+  const [detail, setDetail] = useState<Session | null>(null)
+  const [error, setError] = useState('')
+  const [cursor, setCursor] = useState(0)
+  const shown = records.filter(row => !days || Date.parse(row.date) >= now - days * 86400000)
+  async function view(record: Session) {
+    setError('')
+    setCursor(0)
+    setDetail(record)
+    if (record.measurements || record.id.startsWith('demo-')) return
+    try {
+      const data = await request<Session>('/sessions/' + encodeURIComponent(record.id))
+      setDetail(previous => previous?.id === record.id ? data : previous)
+    } catch { setError('Could not load measurement history.') }
+  }
+  function download() {
+    const url = URL.createObjectURL(new Blob([sessionsCsv(shown)], { type: 'text/csv;charset=utf-8' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'kneecare-' + mode.toLowerCase() + '-sessions.csv'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  const sample = detail?.measurements?.[cursor]
+  return <><section className="panel"><h2>{mode} session history</h2>
+    <div className="actions report-tools"><label>Date range<select value={days} onChange={event => { setDays(Number(event.target.value)); setDetail(null) }}>
+      <option value="0">All history</option><option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option>
+    </select></label><button className="secondary" onClick={download} disabled={!shown.length}>Export CSV</button></div>
+    {pending.length > 0 && <p className="muted">{pending.length} session(s) waiting for backend sync.</p>}
+    {!shown.length && <p className="muted">No sessions in this date range.</p>}
+    {shown.map(session => <div className="data-row" key={session.id}><div><strong>{session.exercise}</strong><small>{new Date(session.date).toLocaleString()} · {session.completed}/{session.prescribed} reps · {session.outcome}</small></div>
+      <button className="secondary" onClick={() => void view(session)}>View details</button></div>)}
+  </section>
+  {detail && <section className="panel spaced"><header className="panel-head"><div><h2>{detail.exercise}</h2><p>{detail.source} · {new Date(detail.date).toLocaleString()} · {detail.outcome}</p></div><button className="secondary" onClick={() => setDetail(null)}>Close details</button></header>
+    <p>{detail.completed}/{detail.prescribed} reps · {detail.duration == null ? 'Duration unavailable' : detail.duration.toFixed(1) + ' s active'} · Peak estimate {detail.peak == null ? 'unavailable' : detail.peak.toFixed(1) + '°'}</p>
+    {error && <p role="alert">{error}</p>}
+    <AngleChart points={(detail.measurements ?? []).map(row => ({ label: new Date(row.timestamp).toLocaleTimeString(), angle: row.angle }))} unit="Estimated knee angle" timeLabel="Sample time" />
+    {sample && detail.measurements && <><label>Replay sample<input type="range" min={0} max={detail.measurements.length - 1} value={cursor} onChange={event => setCursor(Number(event.target.value))} /></label>
+      <p>{new Date(sample.timestamp).toLocaleString()} · {sample.angle == null ? 'Angle unavailable' : sample.angle.toFixed(1) + '° estimated'}</p><PressureBars readings={sample.pressure} /></>}
+    <h2>Recorded events</h2><EventList events={detail.events ?? []} />
+  </section>}</>
+}
+
+function Pressure() {
+  const { sample, mode, device } = useWorkspace()
+  const readings = sample?.pressure ?? []
+  const available = readings.filter(row => row.raw != null && row.voltage != null).length
+  return <section className="panel"><h2>Four FSR channels · {mode}</h2>
+    <p className="muted">{available}/4 channels available. {mode === 'DEMO' ? 'Relative shares use the sum of simulated ADC counts.' : 'Hardware distribution requires calibrated channels and a defined normalization.'} Calibrated force is unavailable.</p>
+    <PressureBars readings={readings} />
+    <div className="rows">{regions.map((region, index) => {
+      const telemetry = mode === "HARDWARE" && device.state === "connected" ? device.packet?.fsr?.[sensorKeys[index]] : null
+      const row = readings.find(reading => reading.region === region)
+      return <div className="data-row" key={region}><div><strong>{region}</strong><small>{mode === 'DEMO' ? 'Simulated · uncalibrated' : (row?.status ?? 'missing') + ' · ' + (row?.calibration ?? 'uncalibrated')}</small></div>
+        <div>{telemetry?.error && <small>{telemetry.error}</small>}<span>{row?.raw == null || row.voltage == null ? 'Unavailable' : row.raw + ' ADC · ' + row.voltage.toFixed(3) + ' V'}</span>{telemetry?.baseline_v != null && <small>Baseline {telemetry.baseline_v.toFixed(3)} V · change {telemetry.adjusted_v?.toFixed(3) ?? 'unavailable'} V · {telemetry.contact == null ? 'contact unavailable' : telemetry.contact ? 'contact' : 'no contact'}</small>}</div></div>
+    })}</div>
+  </section>
+}
+
+function DevicePage() {
+  const { mode, changeMode, online, device, sessionActive } = useWorkspace()
+  const packet = device.packet
+  const fresh = online && device.state === "connected"
+  const calibration = fresh ? packet?.calibration : null
+  const angle = fresh ? hardwareAngle(packet) : null
+  function acceleration(sensor: 'imu_thigh' | 'imu_shin') {
+    const value = imuAccelerationX(device, sensor)
+    return value == null ? 'Unavailable' : value.toFixed(2) + ' m/s\u00b2'
+  }
+  const connection = (connected: boolean | null | undefined) => connected === true ? 'Connected at last sample' : connected === false ? 'Disconnected' : 'Unavailable'
+  return <section className="panel"><h2>Data source and connection</h2>
+    <label>Data source<select value={mode} disabled={sessionActive} onChange={event => changeMode(event.target.value === 'HARDWARE' ? 'HARDWARE' : 'DEMO')}><option value="DEMO">DEMO · simulator</option><option value="HARDWARE">HARDWARE · ESP32</option></select></label>
+    {sessionActive && <p className="muted">End or cancel the session to switch sources.</p>}
+    {[
+      ['Backend', online ? 'Available' : 'Unavailable'], ['ESP32 telemetry', device.state],
+      ['Connection details', online ? device.reason ?? 'Fresh telemetry received' : 'API unavailable or still connecting'],
+      ['Last receipt', device.last_seen ? new Date(device.last_seen).toLocaleString() : 'Unavailable'],
+      ['Sample age', device.age_seconds != null ? device.age_seconds.toFixed(1) + ' s' : 'Unavailable'],
+      ['Sequence', packet?.sequence ?? 'Unavailable'],
+      ['ADC', packet?.adc ?? 'Unspecified'],
+      ['Calibration', calibration ? 'IMU ' + calibration.imu + ' · FSR ' + calibration.fsr + ' · ' + calibration.progress + '%' : 'Unavailable'],
+      ['Prototype alert', fresh && packet?.alert ? 'Above configured demonstration angle' : fresh ? 'None reported' : 'Unavailable'],
+      ['Sensor diagnostic', packet?.diagnostic ?? 'None reported'],
+      ['Device ID', packet?.device_id ?? 'Unavailable'], ['Firmware', packet?.firmware_version ?? 'Unavailable'],
+      ['Last hardware sample', packet ? new Date(packet.timestamp).toLocaleString() : 'Unavailable'],
+      ['Thigh IMU', connection(packet?.imu_thigh?.connected) + (packet?.imu_thigh?.error ? ' · ' + packet.imu_thigh.error : '')], ['Shin IMU', connection(packet?.imu_shin?.connected) + (packet?.imu_shin?.error ? ' · ' + packet.imu_shin.error : '')],
+      ['Thigh acceleration X', acceleration('imu_thigh')], ['Shin acceleration X', acceleration('imu_shin')],
+      ['Angle pipeline', angle != null ? angle.toFixed(1) + '\u00b0 (unvalidated estimate)' : 'Estimate unavailable'],
+    ].map(([label, value]) => <div className="data-row" key={label}><strong>{label}</strong><span className="muted">{value}</span></div>)}
+    <p className="muted">At 115200 baud, send z with the mounted IMUs straight and still, or f with all FSR channels unloaded. Calibration progress appears here while telemetry is live.</p>
+    <details><summary>Connection troubleshooting</summary><p>Check serial output for Wi-Fi, SNTP, and HTTP errors. Verify the LAN IPv4 address, port 8000, backend bind address, and private-network firewall rule.</p></details>
+    <Link className="text-link" to="/pressure">Inspect FSR channels</Link>
+  </section>
+}
+
+export function WorkspacePage({ title, path }: { title: string; path: string }) {
+  const { mode, records, events, sample } = useWorkspace()
+  let content
+  switch (path) {
+    case '/exercises': content = <ExerciseLibrary />; break
+    case '/plan': content = <PlanEditor key={mode} />; break
+    case '/pressure': content = <Pressure />; break
+    case '/rom': content = <section className="panel"><h2>Range of motion · {mode}</h2><p>Current estimate {sample?.angle == null ? 'unavailable' : sample.angle.toFixed(1) + '°'} · Goniometer validation pending</p><Trend sessions={[...records].reverse()} /></section>; break
+    case '/progress': content = <Progress key={mode} />; break
+    case '/device': content = <DevicePage />; break
+    default: content = <section className="panel"><h2>{mode} event log</h2><EventList events={events} /></section>
+  }
+  return <><section className="intro"><div><h1>{title}</h1></div></section>{content}</>
+}
+
+
