@@ -1,9 +1,9 @@
-﻿#pragma once
+#pragma once
 #include <cmath>
 #include <cstdio>
 #include <string>
 
-inline constexpr char firmwareVersion[] = "0.2.1";
+inline constexpr char firmwareVersion[] = "0.2.4";
 
 struct ImuSample {
   bool ok = false;
@@ -62,7 +62,7 @@ inline std::string encode(const Packet& p, const char* device, const char* boot,
     json += "}";
   }
   json += ",\"angle\":";
-  json += std::isfinite(p.angle) ? "{\"degrees\":" + numeric(p.angle) + ",\"algorithm\":\"relative_sagittal_v1\",\"validation\":\"unvalidated\"}" : "null";
+  json += std::isfinite(p.angle) ? "{\"degrees\":" + numeric(p.angle) + ",\"algorithm\":\"relative_gravity_dot_v1\",\"validation\":\"unvalidated\"}" : "null";
   json += ",\"calibration\":{\"imu\":" + quoted(p.imuCal) + ",\"fsr\":" + quoted(p.fsrCal) +
     ",\"progress\":" + std::to_string(p.progress) + "},\"adc\":" + quoted(p.adc) + ",\"diagnostic\":" + quoted(p.diagnostic) +
     ",\"alert\":" + (p.alert ? "\"above_angle_threshold\"" : "null") + ",\"fsr\":{";

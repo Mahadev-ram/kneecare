@@ -1,4 +1,4 @@
-﻿@import "tailwindcss";
+@import "tailwindcss";
 
 @theme {
   --font-sans: "Segoe UI", system-ui, sans-serif;
@@ -148,3 +148,19 @@ button:disabled { cursor: default; opacity: .55; }
 .exercise-demo { margin: 1rem 0; }
 .exercise-demo svg { display: block; width: 100%; max-width: 19rem; background: #101d32; border-radius: .6rem; }
 .exercise-demo figcaption { margin: .4rem 0 .6rem; }
+
+.load-index { flex: 1 1 13rem; }
+.load-index-bar { position: relative; margin-top: .3rem; }
+.load-index-bar progress { display: block; width: 100%; accent-color: var(--color-accent); }
+.load-index-bar span { position: absolute; inset-block: 0; border-left: 2px solid #f5ae54; transform: translateX(-100%); }
+@media (max-width: 560px) {
+  .data-row:has(.load-index) { flex-wrap: wrap; }
+  .data-row:has(.load-index) .load-index { flex-basis: 100%; margin-left: 0; }
+}
+
+.metric .next-action { display: block; margin-top: .35rem; }
+.metric .metric-choice { font-size: 1.25rem; }
+.calibration-guide { margin-top: 1rem; }
+.calibration-guide svg { display: block; width: 100%; max-width: 780px; background: #101d32; border-radius: .6rem; }
+.calibration-guide ol { padding-left: 1.4rem; }
+.calibration-guide li { margin-block: .5rem; }

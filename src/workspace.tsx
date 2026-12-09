@@ -1,12 +1,13 @@
-﻿import { useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
+import { updateSteady } from './steady'
 import { Workspace } from './workspace-context'
 import { assignments, events as demoEvents, latest, sessions as demoSessions } from './demo'
 import { disconnected, hardwareSample, publish, request, statusPath } from './hardware'
 import type { Device } from './hardware'
 import type { Assignment, Session } from './model'
 import { readStored } from './records'
-import type { Mode } from './records'
+import type { EventEntry, Mode } from './records'
 
 const pollMs = 500
 
@@ -19,12 +20,19 @@ function useWorkspaceState() {
   const [now, setNow] = useState(Date.now)
   const [mode, setMode] = useState<Mode>(() => readStored<Mode>('kneecare-mode', 'DEMO') === 'HARDWARE' ? 'HARDWARE' : 'DEMO')
   const [device, setDevice] = useState<Device>(disconnected)
+  const [steady, setSteady] = useState<ReturnType<typeof updateSteady>>(null)
+  const [displayMode, setDisplayMode] = useState<'Normal' | 'Steady'>(() => readStored('kneecare-display', 'Normal') as 'Normal' | 'Steady')
+  const [syncFailed, setSyncFailed] = useState(false)
+  const [syncAttempt, retrySync] = useState(0)
   const [online, setOnline] = useState(false)
   const [plans, setPlans] = useState<Partial<Record<Mode, Assignment[]>>>(() => readStored('kneecare-plans', {}))
   const [local, setLocal] = useState<Session[]>(() => readStored('kneecare-records', []))
   const [remote, setRemote] = useState<Session[]>([])
   const [pending, setPending] = useState<string[]>(() => readStored('kneecare-pending', []))
   const [message, setMessage] = useState('')
+  const [selectedId, setSelectedId] = useState('')
+  const [activeEvents, setActiveEvents] = useState<EventEntry[]>([])
+  const [limits, setLimits] = useState<Partial<Record<Mode, Record<string, Pick<Assignment, 'angleLimit' | 'loadLimit'>>>>>(() => readStored('kneecare-expo-limits', {}))
   const [sessionActive, setSessionActive] = useState(false)
 
   useEffect(() => {
@@ -35,10 +43,10 @@ function useWorkspaceState() {
       let nextPoll = pollMs
       try {
         const status = await request<Device>(statusPath, { signal: controller.signal })
-        if (!controller.signal.aborted) { setOnline(true); setDevice(status) }
+        if (!controller.signal.aborted) { setOnline(true); setDevice(status); setSteady(previous => updateSteady(previous, status)) }
       } catch {
         nextPoll = 2500
-        if (!controller.signal.aborted) { setOnline(false); setDevice(disconnected) }
+        if (!controller.signal.aborted) { setOnline(false); setDevice(disconnected); setSteady(null) }
       } finally {
         if (!controller.signal.aborted) timer = window.setTimeout(poll, nextPoll)
       }
@@ -72,39 +80,44 @@ function useWorkspaceState() {
         if (!row) continue
         try {
           await publish('/sessions', row)
-          if (active) setPending(previous => {
+          if (active) { setSyncFailed(false); setPending(previous => {
             const next = previous.filter(item => item !== id)
             persist('kneecare-pending', next)
             return next
-          })
+          }) }
         } catch {
-          if (active) setMessage('Session upload failed. It remains in this workspace for retry.')
+          if (active) setSyncFailed(true)
           break
         }
       }
     }
     void sync()
     return () => { active = false }
-  }, [online, local, pending])
+  }, [online, local, pending, syncAttempt])
 
-  const plan = plans[mode] ?? (mode === 'DEMO' ? assignments : [])
+  const plan = (plans[mode] ?? (mode === 'DEMO' ? assignments : [])).map(row => ({ ...row, ...limits[mode]?.[row.id] }))
   const records = [...new Map([...remote.filter(row => row.source === mode), ...local.filter(row => row.source === mode), ...(mode === 'DEMO' ? demoSessions : [])].map(row => [row.id, row])).values()]
     .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
-  const events = [...records.flatMap(row => row.events ?? []), ...(mode === 'DEMO' ? demoEvents : [])]
+  const events = [...activeEvents, ...records.flatMap(row => row.events ?? []), ...(mode === 'DEMO' ? demoEvents : [])]
     .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
 
   function changeMode(next: Mode) {
     if (sessionActive) return
     persist('kneecare-mode', next)
     setMode(next)
+    setSelectedId('')
+    setActiveEvents([])
   }
 
   async function savePlan(next: Assignment[], token: string) {
-    const normalized = next.map(item => ({ ...item, completed: 0 }))
+    const normalized = next.map(({ angleLimit: _angleLimit, loadLimit: _loadLimit, ...item }) => ({ ...item, completed: 0 }))
+    const nextLimits = { ...limits, [mode]: Object.fromEntries(next.map(row => [row.id, { angleLimit: row.angleLimit, loadLimit: row.loadLimit }])) }
     if (mode === "HARDWARE") await request("/plans", {
       method: "PUT", headers: { "Content-Type": "application/json", "X-KneeCare-Plan-Token": token },
       body: JSON.stringify({ source: mode, assignments: normalized }),
     })
+    setLimits(nextLimits)
+    persist('kneecare-expo-limits', nextLimits)
     const updated = { ...plans, [mode]: normalized }
     const stored = persist('kneecare-plans', updated)
     setPlans(updated)
@@ -123,7 +136,13 @@ function useWorkspaceState() {
     setPending(queue)
   }
 
-  return { now, mode, changeMode, device, online, plan, savePlan, records, events, saveSession, pending, message, sessionActive, setSessionActive,
+  function changeDisplay(next: 'Normal' | 'Steady') {
+    setDisplayMode(next)
+    persist('kneecare-display', next)
+  }
+
+  const displayDevice = displayMode === 'Steady' && device.state === 'connected' && steady ? steady.device : device
+  return { displayMode, changeDisplay, displayDevice, syncFailed, retrySessions: () => { setSyncFailed(false); retrySync(value => value + 1) }, now, mode, changeMode, device, online, plan, savePlan, records, events, saveSession, pending, message, sessionActive, setSessionActive, selectedId, setSelectedId, setActiveEvents,
     sample: mode === 'DEMO' ? latest : hardwareSample(device) }
 }
 

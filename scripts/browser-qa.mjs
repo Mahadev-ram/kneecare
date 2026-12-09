@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFile, readdir } from 'node:fs/promises'
+import { readFile, readdir, mkdir, writeFile } from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const [cdp, base, downloadPath, api = base] = process.argv.slice(2)
@@ -76,7 +76,150 @@ async function nav(path, mobile) {
   await until(heading(pages.find(row => row[0] === path)[1]))
 }
 
+async function screenshot(name) {
+  await mkdir('expo-captures', { recursive: true })
+  const { data } = await send('Page.captureScreenshot', { format: 'png' })
+  await writeFile('expo-captures/' + name + '.png', Buffer.from(data, 'base64'))
+}
+
+async function expo() {
+  const size = width => send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+  await size(1440)
+  await send('Page.addScriptToEvaluateOnNewDocument', { source: "window.tones=0; const osc=AudioContext.prototype.createOscillator; AudioContext.prototype.createOscillator=function(){window.tones++;return osc.call(this)}" })
+  await send('Page.navigate', { url: base })
+  await until(heading('Rehabilitation Overview'))
+  await nav('/device', false)
+  await set('Array.from(document.querySelectorAll("main select")).find(node => Array.from(node.options).some(option => option.value === "HARDWARE"))', 'HARDWARE')
+  await until('JSON.parse(localStorage.getItem("kneecare-mode")) === "HARDWARE"')
+  await nav('/', false)
+  if (process.env.EXPO_QA === 'capture') {
+    for (const width of [1440, 375]) {
+      await size(width)
+      await until(contains('HARDWARE'))
+      assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
+      await screenshot('overview-' + width)
+      await nav('/session', width < 981)
+      assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
+      await screenshot('live-session-' + width)
+      await nav('/', width < 981)
+    }
+    return
+  }
+  await nav('/exercises', false)
+  assert.equal(await js('document.querySelectorAll(".exercise-demo").length'), 4)
+  for (let i = 0; i < 4; i++) {
+    const demo = 'document.querySelectorAll(".exercise-demo")[' + i + ']'
+    await click(demo + '.querySelector("button")')
+    await until(demo + '.innerText.includes("Movement phase")')
+    await until(demo + '.innerText.includes("Return phase")')
+    await until(demo + '.innerText.includes("Replay demonstration")')
+  }
+  await nav('/', false)
+  await click('Array.from(document.querySelectorAll("main a")).find(a => a.textContent === "Set up a bench assignment")')
+  await until(heading('Rehabilitation Plan'))
+  await click(button('Edit plan'))
+  await set('document.querySelector("main select")', 'slide')
+  await click(button('Use engineering bench preset'))
+  await set('document.querySelector("main select")', 'extension')
+  await click(button('Use engineering bench preset'))
+  await set('document.querySelectorAll("fieldset")[1].querySelectorAll("input")[5]', '60')
+  await set('document.querySelectorAll("fieldset")[1].querySelectorAll("input")[6]', '27000')
+  await set('document.querySelector("main input[type=password]")', 'wrong-test-token')
+  await click(button('Save plan'))
+  await until(contains('Authorization failed'))
+  assert.equal(await js('document.querySelectorAll("fieldset").length'), 2)
+  await set('document.querySelector("main input[type=password]")', 'expo-qa')
+  await click(button('Save plan'))
+  await until(contains('Open live session'))
+  await nav('/session', false)
+  await set('document.querySelector("#exercise")', 'slide')
+  await click(button('Watch demo'))
+  await click(button('Play demonstration'))
+  await click(button('Pause demonstration'))
+  await click(button('Enable sound / Test beep'))
+  await until(contains('Sound enabled'))
+  assert.equal(await js('window.tones'), 1)
+  const imu = {connected: true, accel_m_s2: {x: 0, y: 0, z: 9.81}, gyro_deg_s: {x: 0, y: 0, z: 0}}
+  const unavailable = {status: 'missing'}
+  let sequence = 0
+  const boot = String(Date.now())
+  async function post(index, angle = null) {
+    const data = {
+      device_id: 'expo-qa-device', boot_id: boot, firmware_version: 'expo-test', source: 'HARDWARE',
+      sequence: sequence++, timestamp: new Date().toISOString(), imu_thigh: imu,
+      imu_shin: angle == null ? {connected: false, error: 'no_ack'} : imu,
+      angle: angle == null ? null : {degrees: angle, algorithm: 'relative_gravity_dot_v1', validation: 'unvalidated'},
+      calibration: {imu: angle == null ? 'uncalibrated' : 'calibrated', fsr: 'calibrated', progress: 100},
+      fsr: {heel: {status:'ok',raw:500,voltage_v:3.2,calibration:'calibrated',baseline_v:0,
+        adjusted_v:index * 4.096 / 32767}, medial_forefoot: unavailable,
+        lateral_forefoot: {status:'invalid',error:'rail_or_range'}, toe: unavailable},
+    }
+    const r = await fetch(api + 'api/telemetry', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+    assert.equal(r.status, 202, await r.text())
+    await sleep(850)
+  }
+  const alertCount = () => js('Array.from(document.querySelectorAll(".event-list strong")).filter(node => node.textContent === "Heel load index limit reached").length')
+  await post(0, 0)
+  await until(contains('0.0'))
+  await click(button('Start hardware session'))
+  await post(25000)
+  await until(contains('Heel load index 25000 reached limit 25000'))
+  await post(26000)
+  assert.equal(await alertCount(), 1)
+  await post(23000)
+  await post(25000)
+  assert.equal(await alertCount(), 2)
+  assert.equal(await js('window.tones'), 3)
+  await click(button('Mute'))
+  await screenshot('expo-test-alert')
+  await nav('/events', false)
+  await until(contains('Heel load index limit reached'))
+  await nav('/session', false)
+  await click(button('Pause'))
+  await post(26000)
+  assert.equal(await alertCount(), 2)
+  await click(button('Resume'))
+  await sleep(600)
+  assert.equal(await alertCount(), 2)
+  await until(contains('Waiting for fresh telemetry.'), 8000)
+  assert.equal(await alertCount(), 2)
+  await click(button('End session'))
+  await until(contains('Saved to backend.'))
+  await send('Page.reload')
+  await until(heading('Live Session'))
+  await nav('/progress', false)
+  await click(button('View details'))
+  await until(contains('Session thresholds') + ' && ' + contains('Heel load index limit reached'))
+  await nav('/session', false)
+  await set('document.querySelector("#exercise")', 'extension')
+  await until(contains('Upper alert 60 degrees | Load limit 27000'))
+  await until(contains('records observations only'))
+  await post(0, 0)
+  await click(button('Start hardware session'))
+  await post(25000)
+  assert.equal(await alertCount(), 0)
+  await post(27000)
+  assert.equal(await alertCount(), 1)
+  await click(button('End session'))
+  await until(contains('Saved to backend.'))
+  const rows = await (await fetch(api + 'api/sessions?source=HARDWARE')).json()
+  for (const [exercise, angleLimit, loadLimit, count] of [['slide',45,25000,2], ['extension',60,27000,1]]) {
+    const row = rows.find(row => row.assignmentId === exercise)
+    assert.ok(row)
+    assert.ok(row.events.some(event => event.title === 'Session thresholds' &&
+      event.description.includes('Upper alert ' + angleLimit) && event.description.includes('Load limit ' + loadLimit)))
+    assert.equal(row.events.filter(event => event.title === 'Heel load index limit reached').length, count)
+  }
+  assert.deepEqual(failures, [])
+  console.log('Expo workflow passed: presets, demo pause, audio invocation, limits, stale, pause, independent FSR, and observation-only session')
+}
+
 try {
+  if (process.env.EXPO_QA) {
+    await send('Page.enable')
+    await send('Runtime.enable')
+    await expo()
+  } else {
   for (const name of ['Page', 'Runtime', 'Log']) await send(name + '.enable')
   await send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath })
   for (const width of [1440, 375, 320]) {
@@ -104,8 +247,8 @@ try {
     for (let i = 0; i < 4; i++) {
       const figure = 'document.querySelectorAll(".exercise-demo")[' + i + ']'
       await click(figure + '.querySelector("button")')
-      await until(figure + '.querySelector("button").disabled')
-      await until('!' + figure + '.querySelector("button").disabled')
+      await until(figure + '.querySelector("button").textContent === "Pause demonstration"')
+      await until(figure + '.querySelector("button").textContent === "Replay demonstration"')
     }
     await set('document.querySelector("input[type=search]")', 'heel')
     await until(contains('Supine heel slide') + ' && !' + contains('Seated knee extension'))
@@ -168,7 +311,7 @@ try {
   }
 
   await nav('/device', true)
-  await set('document.querySelector("main select")', 'HARDWARE')
+  await set('Array.from(document.querySelectorAll("main select")).find(node => Array.from(node.options).some(option => option.value === "HARDWARE"))', 'HARDWARE')
   await until(contains('disconnected') + ' || ' + contains('stale'))
   const packet = { device_id: 'browser-qa', boot_id: new Date().toISOString(), firmware_version: 'qa-1', sequence: 0,
     timestamp: new Date().toISOString(), source: 'HARDWARE', angle: null,
@@ -176,10 +319,10 @@ try {
     fsr: { heel: { status: 'ok', raw: 123, voltage_v: 0.015375, calibration: 'calibrated', baseline_v: 0.005, adjusted_v: 0.01, contact: false }, medial_forefoot: { status: 'missing' }, lateral_forefoot: { status: 'missing' }, toe: { status: 'invalid' } } }
   const response = await fetch(api + 'api/telemetry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(packet) })
   assert.equal(response.status, 202)
-  await until(contains('browser-qa') + ' && ' + contains('1.25 m/s\u00b2') + ' && ' + contains('Estimate unavailable'))
+  await until(contains('browser-qa') + ' && ' + contains('1.25 m/s\u00b2') + ' && ' + contains('Shin: IMU unavailable'))
   await nav('/pressure', true)
-  await until(contains('123 ADC') + ' && ' + contains('1/4 channels available') + ' && ' + contains('Baseline 0.005 V'))
-  await until(contains('0/4 channels available'), 10000)
+  await until(contains('123 ADC') + ' && ' + contains('Baseline 0.005 V'))
+  await until('!' + contains('123 ADC'), 10000)
   assert.ok(await js('!document.body.innerText.includes("DEMO mode")'))
   await nav('/device', true)
   await until(contains('stale'))
@@ -199,7 +342,7 @@ try {
   await send('Network.enable')
   await send('Network.setBlockedURLs', { urls: [api + 'api/*'] })
   await until(contains('Unavailable') + ' && ' + contains('disconnected'))
-  await set('document.querySelector("main select")', 'DEMO')
+  await set('Array.from(document.querySelectorAll("main select")).find(node => Array.from(node.options).some(option => option.value === "HARDWARE"))', 'DEMO')
   await nav('/session', true)
   await click(button('Start simulated session'))
   await until(contains('running · Active time'))
@@ -210,6 +353,7 @@ try {
   const unexpected = failures.filter(message => !message.includes('ERR_BLOCKED_BY_CLIENT') && !message.includes('ERR_FAILED'))
   assert.deepEqual(unexpected, [])
   console.log('Offline demo recorded an early end and queued backend synchronization')
+  }
 } finally {
   socket.close()
 }

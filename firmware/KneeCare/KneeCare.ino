@@ -7,12 +7,17 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <algorithm>
+#include <cstring>
 #include <sys/time.h>
 #include "processing.h"
 #if __has_include("config.local.h")
 #include "config.local.h"
 #else
 #include "config.example.h"
+#endif
+
+#ifndef KNEECARE_ALLOW_BENCH_IMU_75
+#define KNEECARE_ALLOW_BENCH_IMU_75 0
 #endif
 
 static constexpr int imuAddress[] = {0x68, 0x69};
@@ -27,6 +32,7 @@ static_assert(cfg::alertMax > 0 && cfg::alertMax <= 180, "Invalid alert angle");
 struct Snapshot { Packet packet; unsigned long captured; };
 QueueHandle_t snapshots;
 bool imuReady[2] = {};
+int imuIdentity[2] = {-1, -1};
 bool alertActive = false;
 unsigned long motorUntil = 0, lastBuzz = 0;
 float zero = NAN, filteredAngle = NAN;
@@ -47,26 +53,61 @@ bool writeReg(int address, int reg, int first, int second = -1) {
   if (second >= 0) Wire.write(second);
   return Wire.endTransmission() == 0;
 }
-bool readReg(int address, int reg, uint8_t* data, uint8_t size) {
+struct RegisterRead {
+  int pointerStatus;
+  size_t requestedBytes;
+  size_t receivedBytes;
+};
+
+RegisterRead readRegister(int address, int reg, uint8_t* data, uint8_t size);
+
+RegisterRead readRegister(int address, int reg, uint8_t* data, uint8_t size) {
   Wire.beginTransmission(address);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0 || Wire.requestFrom(uint8_t(address), size) != size) return false;
-  for (uint8_t i = 0; i < size; ++i) data[i] = Wire.read();
-  return true;
+  const bool pointerQueued = Wire.write(reg) == 1;
+  const int pointerStatus = Wire.endTransmission(false);
+  if (!pointerQueued || pointerStatus != 0)
+    return {pointerQueued ? pointerStatus : -1, 0, 0};
+
+  // Match the working sketch: write the register index without STOP, then
+  // read using a repeated START and finish with STOP.
+  const size_t requestedBytes = Wire.requestFrom(uint8_t(address), size_t(size), true);
+  size_t receivedBytes = 0;
+  while (receivedBytes < size && Wire.available()) {
+    const int value = Wire.read();
+    if (value < 0) break;
+    data[receivedBytes++] = uint8_t(value);
+  }
+  return {pointerStatus, requestedBytes, receivedBytes};
 }
-int16_t signedWord(const uint8_t* bytes) {
-  return int16_t((uint16_t(bytes[0]) << 8) | bytes[1]);
+
+bool readReg(int address, int reg, uint8_t* data, uint8_t size) {
+  const auto read = readRegister(address, reg, data, size);
+  return read.pointerStatus == 0 && read.requestedBytes == size && read.receivedBytes == size;
 }
 ImuSample imuRead(int i) {
   ImuSample sample;
   const int addr = imuAddress[i];
   uint8_t bytes[14];
   if (!imuReady[i]) {
+    Wire.beginTransmission(addr);
+    const auto response = Wire.endTransmission();
+    if (response != 0) {
+      sample.error = response == 2 ? "no_ack" : "i2c_probe_failed";
+      return sample;
+    }
     uint8_t identity;
-    if (!readReg(addr, 0x75, &identity, 1) || identity != 0x68) return sample;
-    imuReady[i] = writeReg(addr, 0x6B, 1) && writeReg(addr, 0x1A, 3) &&
+    if (!readReg(addr, 0x75, &identity, 1)) {
+      sample.error = "identity_read_failed";
+      return sample;
+    }
+    imuIdentity[i] = identity;
+    if (!acceptsImuIdentity(identity, KNEECARE_ALLOW_BENCH_IMU_75)) {
+      sample.error = "unexpected_identity";
+      return sample;
+    }
+    imuReady[i] = writeReg(addr, 0x6B, 0x00) && writeReg(addr, 0x1A, 3) &&
                   writeReg(addr, 0x1B, 0) && writeReg(addr, 0x1C, 0);
-    sample.error = "initializing";
+    sample.error = imuReady[i] ? "initializing" : "initialization_write_failed";
     return sample;
   }
   if (!readReg(addr, 0x3B, bytes, sizeof bytes)) {
@@ -74,22 +115,42 @@ ImuSample imuRead(int i) {
     sample.error = "i2c_read_failed";
     return sample;
   }
-  sample.ok = true;
-  sample.error = nullptr;
-  for (int k = 0; k < 3; ++k) {
-    sample.a[k] = signedWord(bytes + 2*k) * (9.80665f / 16384);
-    sample.g[k] = signedWord(bytes + 8 + 2*k) / 131.0f;
+  if (!decodeMotion(bytes, sizeof bytes, sample)) {
+    imuReady[i] = false;
+    sample.error = "invalid_motion_frame";
+    return sample;
   }
   if (!gravityValid(sample)) sample.error = "acceleration_outside_estimator_window";
   return sample;
 }
 
-FsrSample fsrRead(int i) {
+void reportImuState(int i, const ImuSample& reading) {
+  static const char* lastError[2] = {"", ""};
+  static int lastIdentity[2] = {-1, -1};
+  const char* error = reading.error ? reading.error : "ok";
+  if (std::strcmp(error, "initializing") == 0) return;
+  const bool identityFault = std::strcmp(error, "unexpected_identity") == 0;
+  if (std::strcmp(lastError[i], error) == 0 &&
+      (!identityFault || lastIdentity[i] == imuIdentity[i])) return;
+  lastError[i] = error;
+  lastIdentity[i] = imuIdentity[i];
+  if (identityFault)
+    Serial.printf("IMU 0x%02X: unexpected WHO_AM_I 0x%02X\n", unsigned(imuAddress[i]), unsigned(imuIdentity[i]));
+  else if (reading.ok && imuIdentity[i] == 0x75)
+    Serial.printf("IMU 0x%02X: WHO_AM_I 0x75 (bench override; identity unverified), %s\n",
+                  unsigned(imuAddress[i]), error);
+  else
+    Serial.printf("IMU 0x%02X: %s\n", unsigned(imuAddress[i]), error);
+}
+
+FsrSample fsrRead(int i, unsigned long elapsedMs) {
   FsrSample sample;
   if (cfg::adc == cfg::disabled) { sample.error = "adc_path_disabled"; return sample; }
   if (cfg::adc == cfg::direct) {
     sample.raw = analogRead(adcPins[i]);
-    sample.voltage = analogReadMilliVolts(adcPins[i]) / 1000.0f;
+    uint32_t millivolts = 0;
+    for (int reading = 0; reading < 16; ++reading) millivolts += analogReadMilliVolts(adcPins[i]);
+    sample.voltage = millivolts / 16000.0f;
   } else {
     // Single-shot AINi-to-GND, +/-4.096 V PGA, 860 SPS, comparator disabled.
     const uint16_t config = 0xC3E3 | (i << 12);
@@ -116,13 +177,19 @@ FsrSample fsrRead(int i) {
   }
   sample.voltage = std::fmax(0, sample.voltage);
   sample.status = "ok";
-  const float previous = filteredFsr[i];
-  filteredFsr[i] = std::isfinite(previous) ? previous + .25f*(sample.voltage-previous) : sample.voltage;
   if (std::isfinite(baselines[i])) {
     sample.baseline = baselines[i];
-    sample.adjusted = adjustedVoltage(filteredFsr[i], sample.baseline, cfg::loadingPolarity);
-    const float threshold = cfg::contactV[i];
-    contact[i] = sample.adjusted >= (contact[i] ? .8f*threshold : threshold);
+    const float signal = adjustedVoltage(sample.voltage, sample.baseline, cfg::loadingPolarity);
+    if (cfg::adc == cfg::direct) {
+      contact[i] = directFsrContact(signal, contact[i]);
+      const float display = directFsrDeadband(signal);
+      filteredFsr[i] = display == 0 ? 0 : matchedSmoothing(filteredFsr[i], display, .40f, elapsedMs);
+    } else {
+      filteredFsr[i] = matchedSmoothing(filteredFsr[i], signal, .75f, 500);
+      const float threshold = cfg::contactV[i];
+      contact[i] = filteredFsr[i] >= (contact[i] ? .8f*threshold : threshold);
+    }
+    sample.adjusted = filteredFsr[i];
     sample.contact = contact[i];
   }
   return sample;
@@ -133,37 +200,121 @@ void calibrate(const Packet& packet, unsigned long now) {
   const bool imuJob = job == Job::imu;
   if (imuJob) {
     if (stationary(packet.imu[0]) && stationary(packet.imu[1])) {
-      float value = wrap(pitch(packet.imu[1], cfg::shinSign) - pitch(packet.imu[0], cfg::thighSign));
-      if (windows[0].count) value = windows[0].mean() + wrap(value - windows[0].mean());
-      windows[0].add(value);
+      const float value = gravitySeparation(packet.imu[0], packet.imu[1]);
+      if (std::isfinite(value)) windows[0].add(value);
     }
   } else {
-    bool valid = true;
-    for (const auto& reading : packet.fsr) valid &= std::isfinite(reading.voltage);
-    if (valid) for (int i = 0; i < 4; ++i) windows[i].add(packet.fsr[i].voltage);
+    for (int i = 0; i < 4; ++i)
+      if (windows[i].count < samplesNeeded && std::isfinite(packet.fsr[i].voltage))
+        windows[i].add(packet.fsr[i].voltage);
   }
-  const int percentage = int(windows[0].count * 100 / samplesNeeded);
+  unsigned collected = windows[0].count;
+  if (!imuJob)
+    for (int i = 1; i < 4; ++i) collected = std::min(collected, windows[i].count);
+  const int percentage = int(collected * 100 / samplesNeeded);
   if (percentage / 25 != progress / 25) Serial.printf("Calibration %d%%\n", percentage);
   progress = percentage;
-  if (windows[0].count < samplesNeeded && now - calibrationStarted < 8000) return;
+  if (collected < samplesNeeded && now - calibrationStarted < 8000) return;
   bool accepted = windows[0].count >= samplesNeeded;
   if (imuJob) {
     accepted &= windows[0].stable(2.5f);
     if (accepted) zero = windows[0].mean();
     imuCal = accepted ? "calibrated" : "failed";
   } else {
-    for (const auto& window : windows) accepted &= window.stable(.06f);
-    if (accepted) for (int i = 0; i < 4; ++i) baselines[i] = windows[i].mean();
-    fsrCal = accepted ? "calibrated" : "failed";
+    unsigned calibrated = 0;
+    const char* names[] = {"heel", "medial", "lateral", "toe"};
+    for (int i = 0; i < 4; ++i) {
+      if (windows[i].count >= samplesNeeded && windows[i].stable(.06f)) {
+        baselines[i] = windows[i].mean();
+        ++calibrated;
+        Serial.printf("FSR %s: baseline %.3f V\n", names[i], baselines[i]);
+      } else {
+        Serial.printf("FSR %s: calibration unavailable (%u/%d valid samples%s)\n", names[i],
+                      windows[i].count, samplesNeeded,
+                      windows[i].count >= samplesNeeded ? ", unstable" : "");
+      }
+    }
+    fsrCal = calibrated ? "calibrated" : "failed";
+    Serial.printf("FSR calibration complete: %u/4 channels\n", calibrated);
+    job = Job::idle;
+    return;
   }
-  Serial.println(accepted ? "Calibration complete" : "Calibration failed: insufficient valid or stable samples");
+  if (accepted) {
+    if (imuJob) Serial.printf("IMU calibration complete: straight reference %.2f deg\n", zero);
+    else Serial.println("FSR calibration complete: four unloaded baselines stored");
+  } else if (windows[0].count < samplesNeeded) {
+    Serial.printf("%s calibration failed: collected %u/%d valid samples; %s\n",
+      imuJob ? "IMU" : "FSR", windows[0].count, samplesNeeded,
+      imuJob ? "both sensors must be connected and stationary" : "all four channels must be readable and in range");
+  } else {
+    Serial.println(imuJob ? "IMU calibration failed: reference varied by more than 2.5 deg"
+                          : "FSR calibration failed: an unloaded channel varied by more than 0.06 V");
+  }
   job = Job::idle;
 }
 
-void serialCalibration(unsigned long now) {
+int diagnosticAddress = -1;
+int diagnosticSample = 0;
+unsigned long diagnosticLast = 0;
+
+void startImuDiagnostic(int address, unsigned long now) {
+  Serial.printf("IMU diagnostic requested: 0x%02X\n", unsigned(address));
+  if (diagnosticAddress >= 0 || job != Job::idle) {
+    Serial.println("Finish the active diagnostic or calibration first");
+    return;
+  }
+  Wire.beginTransmission(address);
+  const int probe = Wire.endTransmission();
+  Wire.beginTransmission(address);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  const int wake = Wire.endTransmission();
+
+  uint8_t identity = 0;
+  const auto read = readRegister(address, 0x75, &identity, 1);
+  Serial.printf("IMU diagnostic 0x%02X: probe=%d wake=%d WHO_AM_I pointer=%d returned=%u consumed=%u",
+                unsigned(address), probe, wake, read.pointerStatus,
+                unsigned(read.requestedBytes), unsigned(read.receivedBytes));
+  if (read.pointerStatus == 0 && read.requestedBytes == 1 && read.receivedBytes == 1)
+    Serial.printf(" value=0x%02X\n", unsigned(identity));
+  else
+    Serial.println(" value=unavailable");
+  Serial.println("Raw diagnostic counts only. Tilt this module during the six samples.");
+
+  diagnosticAddress = address;
+  diagnosticSample = 0;
+  diagnosticLast = now;
+}
+
+void sampleImuDiagnostic(unsigned long now) {
+  if (diagnosticAddress < 0 || now - diagnosticLast < 500) return;
+  diagnosticLast = now;
+  uint8_t bytes[14];
+  const auto read = readRegister(diagnosticAddress, 0x3B, bytes, sizeof bytes);
+  Serial.printf("IMU 0x%02X sample %d/6: 0x3B pointer=%d returned=%u consumed=%u",
+                unsigned(diagnosticAddress), ++diagnosticSample, read.pointerStatus,
+                unsigned(read.requestedBytes), unsigned(read.receivedBytes));
+  if (read.pointerStatus == 0 && read.requestedBytes == sizeof bytes && read.receivedBytes == sizeof bytes)
+    Serial.printf(" accel=(%d,%d,%d) gyro=(%d,%d,%d) raw counts\n",
+                  signedWord(bytes), signedWord(bytes + 2), signedWord(bytes + 4),
+                  signedWord(bytes + 8), signedWord(bytes + 10), signedWord(bytes + 12));
+  else
+    Serial.println(" vectors=unavailable");
+  if (diagnosticSample == 6) {
+    Serial.printf("IMU 0x%02X diagnostic complete\n", unsigned(diagnosticAddress));
+    diagnosticAddress = -1;
+  }
+}
+
+void dispatchSerialCommands(unsigned long now) {
   while (Serial.available()) {
     const int command = Serial.read();
+    if (command == 't' || command == 's') {
+      startImuDiagnostic(imuAddress[command == 's'], now);
+      continue;
+    }
     if (command != 'z' && command != 'f') continue;
+    if (diagnosticAddress >= 0) { Serial.println("Finish the active IMU diagnostic first"); continue; }
     if (job != Job::idle) { Serial.println("Calibration already collecting"); continue; }
     if (command == 'f' && cfg::adc == cfg::disabled) { Serial.println("Select the actual FSR ADC in config.local.h"); continue; }
     job = command == 'z' ? Job::imu : Job::fsr;
@@ -271,12 +422,12 @@ void logSensors(const Packet& packet) {
   const auto& shin = packet.imu[1];
   const int length = snprintf(line, sizeof line,
     "Sensors: thigh ax=%.2f m/s2 (%s); shin ax=%.2f m/s2 (%s); angle=%.1f deg; "
-    "FSR V heel=%.3f(%s) medial=%.3f(%s) lateral=%.3f(%s) toe=%.3f(%s)\n",
+    "FSR V heel=%.3f(%s) medial=%.3f(%s) lateral=%.3f(%s raw=%d) toe=%.3f(%s)\n",
     thigh.ok ? thigh.a[0] : NAN, thigh.error ? thigh.error : "ok",
     shin.ok ? shin.a[0] : NAN, shin.error ? shin.error : "ok", packet.angle,
     packet.fsr[0].voltage, packet.fsr[0].error ? packet.fsr[0].error : packet.fsr[0].status,
     packet.fsr[1].voltage, packet.fsr[1].error ? packet.fsr[1].error : packet.fsr[1].status,
-    packet.fsr[2].voltage, packet.fsr[2].error ? packet.fsr[2].error : packet.fsr[2].status,
+    packet.fsr[2].voltage, packet.fsr[2].error ? packet.fsr[2].error : packet.fsr[2].status, packet.fsr[2].raw,
     packet.fsr[3].voltage, packet.fsr[3].error ? packet.fsr[3].error : packet.fsr[3].status);
   if (length > 0 && size_t(length) < sizeof line && Serial.availableForWrite() >= length)
     Serial.write(reinterpret_cast<const uint8_t*>(line), size_t(length));
@@ -285,11 +436,11 @@ void logSensors(const Packet& packet) {
 void setup() {
   Serial.setTxBufferSize(1024);
   Serial.begin(115200);
-  Serial.printf("KneeCare firmware %s boot\n", firmwareVersion);
+  Serial.printf("KneeCare %s | t: thigh, s: shin, z: IMU zero, f: FSR baseline\n", firmwareVersion);
   Serial.printf("z: straight-leg zero; f: unloaded FSR baseline. Provisional range %.1f-%.1f deg\n", cfg::targetMin, cfg::targetMax);
   pinMode(motorPin, OUTPUT);
   digitalWrite(motorPin, LOW);
-  if (!Wire.begin(21, 22, 100000)) {
+  if (!Wire.begin(21, 22, 50000)) {
     Serial.println("I2C initialization failed on GPIO 21/22");
   }
   Wire.setTimeOut(12);
@@ -310,23 +461,28 @@ void loop() {
     digitalWrite(motorPin, LOW);
     motorUntil = 0;
   }
-  serialCalibration(now);
+  dispatchSerialCommands(now);
+  sampleImuDiagnostic(now);
   static unsigned long last = 0;
   if (now - last < 50) { delay(1); return; }
+  const unsigned long elapsedMs = now - last;
   last = now;
   Packet packet;
   packet.adc = cfg::adc == cfg::direct ? "esp32_adc1" : cfg::adc == cfg::ads1115 ? "ads1115" : nullptr;
-  for (int i = 0; i < 2; ++i) packet.imu[i] = imuRead(i);
-  for (int i = 0; i < 4; ++i) packet.fsr[i] = fsrRead(i);
+  for (int i = 0; i < 2; ++i) {
+    packet.imu[i] = imuRead(i);
+    reportImuState(i, packet.imu[i]);
+  }
+  for (int i = 0; i < 4; ++i) packet.fsr[i] = fsrRead(i, elapsedMs);
   calibrate(packet, now);
   packet.imuCal = imuCal;
   packet.fsrCal = fsrCal;
   packet.progress = progress;
   if (cfg::adc == cfg::disabled) packet.diagnostic = "Confirm and select the FSR ADC path";
-  if (std::isfinite(zero) && gravityValid(packet.imu[0]) && gravityValid(packet.imu[1])) {
-    const float angle = std::fmax(0, cfg::flexionSign *
-      wrap(pitch(packet.imu[1], cfg::shinSign) - pitch(packet.imu[0], cfg::thighSign) - zero));
-    filteredAngle = std::isfinite(filteredAngle) ? filteredAngle + .22f*(angle-filteredAngle) : angle;
+  const float angle = zeroedGravityAngle(gravitySeparation(packet.imu[0], packet.imu[1]), zero);
+  if (std::isfinite(angle)) {
+    filteredAngle = matchedSmoothing(std::isfinite(filteredAngle) ? filteredAngle : 0.0f,
+                                     angle, .55f, elapsedMs);
     packet.angle = filteredAngle;
     const bool above = filteredAngle > cfg::alertMax - (alertActive ? 3 : 0);
     if (above && !alertActive && cfg::vibration && (!lastBuzz || now - lastBuzz >= 3000)) {
