@@ -1,4 +1,4 @@
-﻿from datetime import datetime
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
@@ -66,7 +66,7 @@ class FsrChannels(StrictModel):
 
 class Angle(StrictModel):
     degrees: AngleDegrees
-    algorithm: Literal["relative_sagittal_v1"]
+    algorithm: Literal["relative_sagittal_v1", "relative_gravity_dot_v1"]
     validation: Literal["unvalidated"]
 
 

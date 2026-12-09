@@ -5,6 +5,27 @@
 
 int main(int argc, char** argv) {
   assert(argc <= 2);
+  assert(acceptsImuIdentity(0x68, false));
+  assert(!acceptsImuIdentity(0x75, false));
+  assert(acceptsImuIdentity(0x75, true));
+  assert(!acceptsImuIdentity(0x76, true));
+  uint8_t frame[14] = {0xFF, 0x80, 0, 0, 0x40, 0, 0, 0, 0, 131};
+  ImuSample decoded;
+  assert(!decodeMotion(frame, 13, decoded) && !decoded.ok);
+  assert(decodeMotion(frame, 14, decoded));
+  assert(decoded.ok && decoded.a[0] < 0 && decoded.g[0] == 1);
+  uint8_t emptyFrame[14] = {};
+  ImuSample missing;
+  assert(!decodeMotion(emptyFrame, 14, missing) && !missing.ok);
+  assert(std::isnan(gravitySeparation(decoded, missing)));
+  assert(zeroedGravityAngle(179, 0) == 150);
+  assert(directFsrDeadband(.044f) == 0);
+  assert(directFsrDeadband(.045f) == .045f);
+  assert(directFsrContact(.040f, true) && directFsrDeadband(.040f) == 0);
+  assert(!directFsrContact(.035f, true));
+  float filtered = 0;
+  for (int i = 0; i < 10; ++i) filtered = matchedSmoothing(filtered, 1, .55f, 50);
+  assert(std::fabs(filtered - .45f) < .0001f);
   Packet p;
   p.adc = "ads1115";
   p.imu[0].ok = p.imu[1].ok = true;
@@ -12,7 +33,16 @@ int main(int argc, char** argv) {
   assert(stationary(p.imu[0]));
   p.imu[1].a[0] = 6.93435f;
   p.imu[1].a[2] = 6.93435f;
-  assert(std::fabs(pitch(p.imu[1], 1) - pitch(p.imu[0], 1) - 45) < .01f);
+  assert(gravitySeparation(p.imu[0], p.imu[0]) < .01f);
+  assert(std::fabs(gravitySeparation(p.imu[0], p.imu[1]) - 45) < .01f);
+  assert(std::isnan(gravitySeparation(p.imu[0], ImuSample{})));
+  assert(zeroedGravityAngle(46.9f, 45.0f) == 0);
+  assert(zeroedGravityAngle(43.0f, 45.0f) == 2);
+  assert(std::isnan(zeroedGravityAngle(45, NAN)));
+  assert(!directFsrContact(.044f, false));
+  assert(directFsrContact(.045f, false));
+  assert(directFsrContact(.036f, true));
+  assert(!directFsrContact(.035f, true));
   Window window;
   window.add(1);
   window.add(1.01f);

@@ -18,11 +18,16 @@ export const disconnected: Device = { state: 'disconnected', packet: null, age_s
 const configuredDevice = import.meta.env?.VITE_KNEECARE_DEVICE_ID as string | undefined
 export const statusPath = configuredDevice ? "/device/status?device_id=" + encodeURIComponent(configuredDevice) : "/device/status"
 const apiBase = import.meta.env?.VITE_KNEECARE_API_URL ?? ''
+export class ApiError extends Error {
+  readonly status: number
+  constructor(status: number) { super('API request failed (' + status + ')'); this.status = status }
+}
+
 export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const timeout = AbortSignal.timeout(3000)
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
   const response = await fetch(apiBase + '/api' + path, { ...options, signal })
-  if (!response.ok) throw new Error('API request failed (' + response.status + ')')
+  if (!response.ok) throw new ApiError(response.status)
   return response.json() as Promise<T>
 }
 export function publish(path: string, data: unknown, method = 'POST') {
@@ -35,8 +40,48 @@ export function pressureReadings(packet: Telemetry): Reading[] {
       voltage: row?.status === 'ok' ? row.voltage_v : null, share: null, status: row?.status ?? 'missing', calibration: row?.calibration ?? 'uncalibrated' }
   })
 }
+export const loadIndexDisplayMax = 25000
+const configuredHighLoad = Number(import.meta.env?.VITE_KNEECARE_HIGH_LOAD_INDEX)
+export const highLoadIndex = Number.isFinite(configuredHighLoad) && configuredHighLoad > 0 ? configuredHighLoad : 25000
+
+export function loadIndex(adjustedVolts: number | null | undefined) {
+  return typeof adjustedVolts === 'number' && Number.isFinite(adjustedVolts)
+    ? Math.round(Math.max(0, adjustedVolts) * 32767 / 4.096) : null
+}
+
+export function channelLoadIndex(device: Device, key: typeof sensorKeys[number]) {
+  if (device.state !== 'connected' || device.packet?.test) return null
+  const row = device.packet?.fsr[key]
+  return row?.status === 'ok' ? loadIndex(row.adjusted_v) : null
+}
+
+export function imuStatus(device: Device, key: 'imu_thigh' | 'imu_shin') {
+  if (device.state === 'stale') return 'Stale telemetry'
+  if (device.state !== 'connected' || !device.packet || device.packet.test) return 'No live telemetry'
+  const imu = device.packet[key]
+  if (imu?.error === 'unexpected_identity') return 'Unexpected identity'
+  if (imu?.error === 'acceleration_outside_estimator_window' || imu?.error === 'i2c_read_failed' || imu?.error === 'invalid_motion_frame')
+    return 'Invalid sample (' + imu.error + ')'
+  if (!imu?.connected) return 'IMU unavailable' + (imu?.error ? ' (' + imu.error + ')' : '')
+  return 'Connected'
+}
+
+export function angleStatus(device: Device) {
+  const angle = device.state === 'connected' ? hardwareAngle(device.packet) : null
+  if (angle != null) return angle.toFixed(1) + '\u00b0 (unvalidated estimate)'
+  if (device.state !== 'connected' || !device.packet || device.packet.test) return imuStatus(device, 'imu_thigh')
+  const faults = (['imu_thigh', 'imu_shin'] as const).flatMap(key => {
+    const status = imuStatus(device, key)
+    return status === 'Connected' ? [] : [(key === 'imu_thigh' ? 'Thigh: ' : 'Shin: ') + status]
+  })
+  if (faults.length) return faults.join(' / ')
+  if (device.packet.calibration?.imu !== 'calibrated') return 'Waiting for straight-leg zero calibration (send z)'
+  return 'Invalid or unavailable angle sample'
+}
+
 export function hardwareAngle(packet: Telemetry | null) {
-  return packet?.imu_thigh?.connected && packet?.imu_shin?.connected && packet.calibration?.imu === 'calibrated'
+  return !packet?.test && packet?.imu_thigh?.connected && !packet.imu_thigh.error &&
+    packet.imu_shin?.connected && !packet.imu_shin.error && (!packet.calibration || packet.calibration.imu === 'calibrated')
     ? packet.angle?.degrees ?? null : null
 }
 

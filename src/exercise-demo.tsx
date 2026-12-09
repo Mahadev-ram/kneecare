@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 const movements: Record<string, { start: [number, number]; end: [number, number]; description: string }> = {
   extension: { start: [0, 85], end: [0, 10], description: 'Keep the thigh supported while the shin straightens.' },
@@ -10,14 +10,18 @@ const movements: Record<string, { start: [number, number]; end: [number, number]
 export function ExerciseDemo({ id, name }: { id: string; name: string }) {
   const motion = movements[id]
   const [playing, setPlaying] = useState(false)
-  const [progress, setProgress] = useState(0)
+  const [elapsed, setElapsed] = useState(0)
+  const position = useRef(0)
+  const phase = elapsed === 0 || elapsed === 1 ? 'Starting pose' : elapsed < .5 ? 'Movement phase' : 'Return phase'
+  const progress = (1 - Math.cos(elapsed * Math.PI * 2)) / 2
   useEffect(() => {
     if (!playing) return
-    const start = performance.now()
+    const start = performance.now() - position.current * 2800
     let frame = 0
     function update(now: number) {
       const elapsed = Math.min(1, (now - start) / 2800)
-      setProgress((1 - Math.cos(elapsed * Math.PI * 2)) / 2)
+      position.current = elapsed
+      setElapsed(elapsed)
       if (elapsed < 1) frame = requestAnimationFrame(update)
       else setPlaying(false)
     }
@@ -37,7 +41,12 @@ export function ExerciseDemo({ id, name }: { id: string; name: string }) {
         <g transform={'translate(52 0) rotate(' + knee + ')'}><path d="M0 0H48" /><circle r="4" fill="currentColor" strokeWidth="2" /></g>
       </g>
     </svg>
-    <figcaption>{motion.description}</figcaption>
-    <button className="secondary" disabled={playing} onClick={() => setPlaying(true)}>{playing ? 'Playing demonstration' : 'Play demonstration'}</button>
+    <figcaption><strong>{phase}</strong><br />{motion.description}<br />
+      {id === 'slide' || id === 'flexion' ? 'Two IMUs estimate knee angle for automatic counting.' :
+        'Observe the movement and sensor readings. Automatic counting is unavailable.'}</figcaption>
+    <button className="secondary" onClick={() => {
+      if (!playing && position.current === 1) { position.current = 0; setElapsed(0) }
+      setPlaying(!playing)
+    }}>{playing ? 'Pause demonstration' : elapsed === 1 ? 'Replay demonstration' : elapsed ? 'Resume demonstration' : 'Play demonstration'}</button>
   </figure>
 }

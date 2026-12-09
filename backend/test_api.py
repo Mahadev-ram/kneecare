@@ -161,6 +161,37 @@ class ApiTest(unittest.TestCase):
         self.assertEqual(status["packet"]["alert"], "above_angle_threshold")
         self.assertTrue(status["packet"]["fsr"]["heel"]["contact"])
 
+    def test_sensor_update_packets_and_legacy_angle(self):
+        imu = {"connected": True, "accel_m_s2": {"x": 0, "y": 0, "z": 9.81},
+               "gyro_deg_s": {"x": 0, "y": 0, "z": 0}}
+        absent = {"connected": False, "error": "no_ack"}
+        cases = [
+            (imu, imu, "relative_sagittal_v1", False),
+            (imu, imu, "relative_gravity_dot_v1", True),
+            (imu, absent, None, False),
+            (absent, absent, None, False),
+            (absent, absent, None, True),
+        ]
+        for index, (thigh, shin, algorithm, fsrs_available) in enumerate(cases):
+            with self.subTest(index=index):
+                payload = packet(index, boot_id=f"sensor-case-{index}")
+                payload.update(device_id=f"sensor-case-{index}", imu_thigh=thigh, imu_shin=shin,
+                               adc="esp32_adc1", calibration={
+                                   "imu": "calibrated" if algorithm else "uncalibrated",
+                                   "fsr": "uncalibrated", "progress": 0,
+                               })
+                payload["angle"] = {"degrees": 42, "algorithm": algorithm,
+                                    "validation": "unvalidated"} if algorithm else None
+                channel = {"status": "ok", "raw": 640, "voltage_v": 0.421} if fsrs_available else {"status": "missing"}
+                payload["fsr"] = {key: channel for key in payload["fsr"]}
+                reply = self.client.post("/api/telemetry", json=payload, headers=self.headers)
+                self.assertEqual(reply.status_code, 202, reply.text)
+                result = self.client.get("/api/device/status", params={"device_id": payload["device_id"]}).json()["packet"]
+                self.assertEqual(result["angle"], payload["angle"])
+                self.assertEqual(result["imu_thigh"]["connected"], thigh["connected"])
+                self.assertEqual(result["imu_shin"]["connected"], shin["connected"])
+                self.assertEqual(result["fsr"]["heel"]["voltage_v"], channel.get("voltage_v"))
+
     def test_exact_firmware_encoder(self):
         import shutil
         import subprocess

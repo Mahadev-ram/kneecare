@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { automaticCounting, elapsed, emptyRep, measure, ready, transition, validPlan } from '../src/session-engine.ts'
 import { dailyTotals, sessionsCsv } from '../src/records.ts'
-import { hardwareAngle, hardwareSample, imuAccelerationX, pressureReadings } from '../src/hardware.ts'
+import { angleStatus, channelLoadIndex, hardwareAngle, hardwareSample, imuAccelerationX, loadIndex, pressureReadings } from '../src/hardware.ts'
 
 const plan = { min: 55, max: 80, reps: 3, hold: 1, rest: 3 }
 const config = { start: 30, peak: 55, ceiling: 80, returned: 35, holdMs: 500, debounceMs: 200, refractoryMs: 1000, filter: 1 }
@@ -99,4 +99,40 @@ test('fresh single IMU provides X acceleration without a knee estimate', () => {
 
 test('automatic counting only supports the increasing-flexion exercises', () => {
   assert.deepEqual(['extension', 'slide', 'flexion', 'raise', 'custom'].filter(automaticCounting), ['slide', 'flexion'])
+})
+
+test('relative load index preserves readings above the display maximum', () => {
+  assert.equal(loadIndex(0), 0)
+  assert.equal(loadIndex(1), 8000)
+  assert.equal(loadIndex(3.125), 24999)
+  assert.equal(loadIndex(4.096), 32767)
+  assert.equal(loadIndex(undefined), null)
+  const device = { state: 'connected', packet: { fsr: {
+    heel: { status: 'ok', adjusted_v: 0 }, medial_forefoot: { status: 'ok', adjusted_v: 0.2 },
+    lateral_forefoot: { status: 'missing' }, toe: { status: 'ok' },
+  } } }
+  const medial = channelLoadIndex(device, 'medial_forefoot')
+  device.packet.fsr.heel.adjusted_v = 1
+  assert.equal(channelLoadIndex(device, 'heel'), 8000)
+  assert.equal(channelLoadIndex(device, 'medial_forefoot'), medial)
+  assert.equal(channelLoadIndex(device, 'lateral_forefoot'), null)
+  assert.equal(channelLoadIndex(device, 'toe'), null)
+  assert.equal(channelLoadIndex({ ...device, state: 'stale' }, 'heel'), null)
+})
+
+test('explains angle availability using current IMU and calibration state', () => {
+  const device = { state: 'connected', packet: {
+    imu_thigh: { connected: false, error: 'unexpected_identity' },
+    imu_shin: { connected: false, error: 'no_ack' },
+  } }
+  assert.match(angleStatus(device), /Thigh: Unexpected identity.*Shin: IMU unavailable/)
+  assert.equal(angleStatus({ ...device, state: 'stale' }), 'Stale telemetry')
+  device.packet.imu_thigh = { connected: true, error: 'acceleration_outside_estimator_window' }
+  device.packet.imu_shin = { connected: true }
+  assert.match(angleStatus(device), /Thigh: Invalid sample/)
+  device.packet.imu_thigh = { connected: true }
+  assert.match(angleStatus(device), /Waiting for straight-leg zero calibration/)
+  device.packet.calibration = { imu: 'calibrated' }
+  device.packet.angle = { degrees: 21.5 }
+  assert.match(angleStatus(device), /^21.5/)
 })
