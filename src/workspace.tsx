@@ -3,7 +3,7 @@ import type { ReactNode } from 'react'
 import { updateSteady } from './steady'
 import { Workspace } from './workspace-context'
 import { assignments, events as demoEvents, latest, sessions as demoSessions } from './demo'
-import { disconnected, hardwareSample, publish, request, statusPath } from './hardware'
+import { ApiError, disconnected, hardwareSample, publish, request, statusPath } from './hardware'
 import type { Device } from './hardware'
 import type { Assignment, Session } from './model'
 import { readStored } from './records'
@@ -32,7 +32,11 @@ function useWorkspaceState() {
   const [message, setMessage] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [activeEvents, setActiveEvents] = useState<EventEntry[]>([])
-  const [limits, setLimits] = useState<Partial<Record<Mode, Record<string, Pick<Assignment, 'angleLimit' | 'loadLimit'>>>>>(() => readStored('kneecare-expo-limits', {}))
+  const [limits, setLimits] = useState<Partial<Record<Mode, Record<string, Pick<Assignment, 'angleLimit' | 'loadLimit' | 'angleEnabled' | 'loadLimits'>>>>>(() => readStored('kneecare-expo-limits', {}))
+  const [expo, setExpo] = useState<{ configured: boolean; enabled: boolean; cooldown: number; last: string | null } | null>(null)
+  const [phoneKey, setPhoneKey] = useState('')
+  const [historyBusy, setHistoryBusy] = useState(false)
+  const [cutoffs, setCutoffs] = useState<Partial<Record<Mode, number>>>(() => readStored('kneecare-history-cutoffs', {}))
   const [sessionActive, setSessionActive] = useState(false)
 
   useEffect(() => {
@@ -58,6 +62,26 @@ function useWorkspaceState() {
   useEffect(() => {
     if (!online) return
     const controller = new AbortController()
+    const refresh = () => request<NonNullable<typeof expo>>('/expo', { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) setExpo(value) }).catch(() => {})
+    void refresh()
+    const timer = phoneKey ? window.setInterval(refresh, 2000) : undefined
+    request<Partial<Record<Mode, number>>>('/history/cutoffs', { signal: controller.signal }).then(value => {
+      if (!controller.signal.aborted) {
+        setCutoffs(previous => ({ ...previous, ...value }))
+        setLocal(previous => {
+          const kept = previous.filter(row => Date.parse(row.date) > (value[row.source] ?? 0) * 1000)
+          persist('kneecare-records', kept)
+          return kept
+        })
+      }
+    }).catch(() => {})
+    return () => { controller.abort(); window.clearInterval(timer) }
+  }, [online, phoneKey])
+
+  useEffect(() => {
+    if (!online) return
+    const controller = new AbortController()
     for (const source of ['DEMO', 'HARDWARE'] as const) {
       request<Session[]>('/sessions?source=' + source, { signal: controller.signal })
         .then(rows => { if (!controller.signal.aborted) setRemote(previous => [...previous.filter(row => row.source !== source), ...rows]) })
@@ -71,13 +95,20 @@ function useWorkspaceState() {
   }, [online])
 
   useEffect(() => {
-    if (!online || !pending.length) return
+    if (!online || !pending.length || historyBusy) return
     let active = true
     async function sync() {
       for (const id of pending) {
         if (!active) break
         const row = local.find(record => record.id === id)
-        if (!row) continue
+        if (!row) {
+          if (active) setPending(previous => {
+            const next = previous.filter(item => item !== id)
+            persist('kneecare-pending', next)
+            return next
+          })
+          continue
+        }
         try {
           await publish('/sessions', row)
           if (active) { setSyncFailed(false); setPending(previous => {
@@ -85,7 +116,15 @@ function useWorkspaceState() {
             persist('kneecare-pending', next)
             return next
           }) }
-        } catch {
+        } catch (error) {
+          if (active && error instanceof ApiError && error.status === 410) {
+            setLocal(previous => {
+              const kept = previous.filter(item => item.id !== id)
+              persist('kneecare-records', kept)
+              return kept
+            })
+            continue
+          }
           if (active) setSyncFailed(true)
           break
         }
@@ -93,12 +132,17 @@ function useWorkspaceState() {
     }
     void sync()
     return () => { active = false }
-  }, [online, local, pending, syncAttempt])
+  }, [online, local, pending, syncAttempt, historyBusy])
 
   const plan = (plans[mode] ?? (mode === 'DEMO' ? assignments : [])).map(row => ({ ...row, ...limits[mode]?.[row.id] }))
-  const records = [...new Map([...remote.filter(row => row.source === mode), ...local.filter(row => row.source === mode), ...(mode === 'DEMO' ? demoSessions : [])].map(row => [row.id, row])).values()]
-    .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
-  const events = [...activeEvents, ...records.flatMap(row => row.events ?? []), ...(mode === 'DEMO' ? demoEvents : [])]
+  function recordsFor(source: Mode) {
+    const rows = [...remote, ...local, ...(source === 'DEMO' && !cutoffs.DEMO ? demoSessions : [])]
+    return [...new Map(rows.filter(row => row.source === source).map(row => [row.id, row])).values()]
+      .filter(row => Date.parse(row.date) > (cutoffs[source] ?? 0) * 1000)
+      .sort((a, b) => Date.parse(b.date) - Date.parse(a.date))
+  }
+  const records = recordsFor(mode)
+  const events = [...activeEvents, ...records.flatMap(row => row.events ?? []), ...(mode === 'DEMO' && !cutoffs.DEMO ? demoEvents : [])]
     .sort((a, b) => Date.parse(b.time) - Date.parse(a.time))
 
   function changeMode(next: Mode) {
@@ -110,20 +154,51 @@ function useWorkspaceState() {
   }
 
   async function savePlan(next: Assignment[], token: string) {
-    const normalized = next.map(({ angleLimit: _angleLimit, loadLimit: _loadLimit, ...item }) => ({ ...item, completed: 0 }))
-    const nextLimits = { ...limits, [mode]: Object.fromEntries(next.map(row => [row.id, { angleLimit: row.angleLimit, loadLimit: row.loadLimit }])) }
+    const normalized = next.map(({ angleLimit: _angleLimit, loadLimit: _loadLimit, angleEnabled: _angleEnabled, loadLimits: _loadLimits, ...item }) => ({ ...item, completed: 0 }))
+    const nextLimits = { ...limits, [mode]: Object.fromEntries(next.map(row => [row.id, { angleLimit: row.angleLimit, loadLimit: row.loadLimit, angleEnabled: row.angleEnabled, loadLimits: row.loadLimits }])) }
     if (mode === "HARDWARE") await request("/plans", {
       method: "PUT", headers: { "Content-Type": "application/json", "X-KneeCare-Plan-Token": token },
-      body: JSON.stringify({ source: mode, assignments: normalized }),
+      body: JSON.stringify({ source: mode, assignments: expo ? next.map(item => ({ ...item, completed: 0 })) : normalized }),
     })
     setLimits(nextLimits)
     persist('kneecare-expo-limits', nextLimits)
-    const updated = { ...plans, [mode]: normalized }
+    const updated = { ...plans, [mode]: expo ? next.map(item => ({ ...item, completed: 0 })) : normalized }
     const stored = persist('kneecare-plans', updated)
     setPlans(updated)
     if (!stored) setMessage('Browser storage is unavailable. Plan changes are held in memory.')
-    if (online && mode === 'DEMO') void publish('/plans', { source: mode, assignments: normalized }, 'PUT')
+    if (online && mode === 'DEMO') void publish('/plans', { source: mode, assignments: expo ? next.map(item => ({ ...item, completed: 0 })) : normalized }, 'PUT')
       .catch(() => setMessage('Plan saved in this browser. Backend storage failed.'))
+  }
+
+  async function configurePhone(enabled: boolean, cooldown: number, token: string) {
+    const response = await request<{ key: string }>('/phone/settings', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-KneeCare-Plan-Token': token },
+      body: JSON.stringify({ enabled, cooldown }),
+    })
+    setPhoneKey(response.key)
+    setExpo(await request<NonNullable<typeof expo>>('/expo'))
+  }
+
+  async function clearHistory(source: Mode, confirmation: string, token: string) {
+    if (sessionActive || historyBusy) throw new Error('Finish the active session first.')
+    setHistoryBusy(true)
+    try {
+      const result = await request<{ cleared_at: number }>('/history/clear', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-KneeCare-Plan-Token': token },
+        body: JSON.stringify({ source, confirmation }),
+      })
+      const kept = local.filter(row => row.source !== source)
+      const wiped = new Set(local.filter(row => row.source === source).map(row => row.id))
+      const queue = pending.filter(id => !wiped.has(id))
+      const next = { ...cutoffs, [source]: result.cleared_at }
+      persist('kneecare-records', kept)
+      persist('kneecare-pending', queue)
+      persist('kneecare-history-cutoffs', next)
+      setLocal(kept)
+      setPending(queue)
+      setCutoffs(next)
+      setRemote(previous => previous.filter(row => row.source !== source))
+    } finally { setHistoryBusy(false) }
   }
 
   function saveSession(record: Session) {
@@ -142,7 +217,7 @@ function useWorkspaceState() {
   }
 
   const displayDevice = displayMode === 'Steady' && device.state === 'connected' && steady ? steady.device : device
-  return { displayMode, changeDisplay, displayDevice, syncFailed, retrySessions: () => { setSyncFailed(false); retrySync(value => value + 1) }, now, mode, changeMode, device, online, plan, savePlan, records, events, saveSession, pending, message, sessionActive, setSessionActive, selectedId, setSelectedId, setActiveEvents,
+  return { expo, phoneKey, configurePhone, clearHistory, historyBusy, displayMode, changeDisplay, displayDevice, syncFailed, retrySessions: () => { setSyncFailed(false); retrySync(value => value + 1) }, now, mode, changeMode, device, online, plan, savePlan, records, recordsFor, events, saveSession, pending, message, sessionActive, setSessionActive, selectedId, setSelectedId, setActiveEvents,
     sample: mode === 'DEMO' ? latest : hardwareSample(device) }
 }
 

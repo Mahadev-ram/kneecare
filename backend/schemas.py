@@ -136,6 +136,29 @@ class Event(StrictModel):
     source: Mode
 
 
+ChannelKey = Literal["heel", "medial_forefoot", "lateral_forefoot", "toe"]
+LoadLimit = Annotated[float, Field(gt=0, le=32767)]
+
+
+class HistoryClear(StrictModel):
+    source: Mode
+    confirmation: Name
+
+
+class PhoneSettings(StrictModel):
+    enabled: bool
+    cooldown: int = Field(ge=0, le=600)
+
+
+class PhoneCrossing(StrictModel):
+    session: Name
+    boot: Name
+    sequence: int = Field(ge=0)
+    channel: ChannelKey | Literal["angle"]
+    value: float = Field(ge=0, le=32767)
+    limit: LoadLimit
+
+
 class Assignment(StrictModel):
     id: Name
     name: Name
@@ -146,6 +169,10 @@ class Assignment(StrictModel):
     rest: float = Field(ge=0, le=600)
     instructions: str = Field(max_length=500)
     completed: Literal[0] = 0
+    angleLimit: Annotated[float, Field(gt=0, le=180)] | None = None
+    angleEnabled: bool = True
+    loadLimit: LoadLimit | None = None
+    loadLimits: dict[ChannelKey, LoadLimit | None] | None = None
 
     @model_validator(mode="after")
     def check_range(self):

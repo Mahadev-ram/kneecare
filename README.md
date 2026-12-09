@@ -32,6 +32,16 @@ Open `http://127.0.0.1:8018/docs` for the interactive API schema. Set these opti
 | `KNEECARE_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Allowed browser origins, comma separated. |
 | `KNEECARE_TELEMETRY_TOKEN` | Empty | Optional shared telemetry token. Configure it before accepting traffic from the ESP32. |
 | `KNEECARE_PLAN_TOKEN` | Empty | Hardware plan changes are disabled while this is empty. When set, the local administrator enters it in the hardware plan editor. |
+| `KNEECARE_TELEGRAM_BOT_TOKEN` | Empty | Optional Telegram bot token. Set this only in the backend process environment. |
+| `KNEECARE_TELEGRAM_CHAT_ID` | Empty | Optional private Telegram chat ID. Set this only in the backend process environment. |
+
+### Expo monitoring and history
+
+Edit angle and per-channel Load index limits in Rehabilitation Plan. The 25,000 pressure bar is a display scale, and the alerts operate on the full relative Load index. While an alert is active, a valid reading must fall strictly below the limit minus the smaller of half the limit or 3 degrees for angle and 1,000 index units for load.
+
+To enable Telegram, set both Telegram environment variables in the existing backend launch environment, then restart that backend. Open Device & Calibration, enter the administrator token, choose a per-channel cooldown, and select **Enable phone alerts**. Re-enter the token and select **Send test notification**. The dashboard shows whether the provider accepted the request. Check the destination chat for receipt. The open dashboard evaluates alerts during active Hardware sessions, and a browser reload requires enabling phone alerts again. Local monitoring and sound can run without Telegram.
+
+After updating the backend, SQLite creates two additional tables on startup for scoped history cutoffs and phone notification status. Preserve the existing database path and launch settings. In Progress & Reports, export the selected mode with the history date range set to **All history** before clearing. Hardware history requires the administrator token and the confirmation phrase. Physical zero calibration remains in Device & Calibration.
 
 The API includes health, device status, telemetry ingestion, exercises, plans, sessions, session measurements, and events. Sessions and plans are source-scoped. Completed and early-ended sessions contribute their recorded repetitions, while cancellations remain in history and do not contribute to daily totals. Demo sessions can be recorded offline in the browser and uploaded after the backend connects. Browser storage is finite. The application surfaces write failures and retains unsaved data in memory where possible. Session replay retains up to 3,600 samples and 500 events per recording.
 

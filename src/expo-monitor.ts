@@ -22,5 +22,8 @@ export function evaluateLimits(state: AlertState, timestamp: number, signals: Li
 }
 
 export function sessionSettings(assignment: Assignment) {
-  return { ...assignment, angleLimit: assignment.angleLimit ?? assignment.max, loadLimit: assignment.loadLimit ?? null }
+  const fallback = assignment.loadLimit ?? null
+  return { ...assignment, angleLimit: assignment.angleLimit ?? assignment.max, angleEnabled: assignment.angleEnabled !== false,
+    loadLimit: fallback, loadLimits: { heel: fallback, medial_forefoot: fallback, lateral_forefoot: fallback, toe: fallback, ...assignment.loadLimits } }
+
 }

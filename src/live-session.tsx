@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { AngleChart } from './charts'
-import { angleStatus, channelLoadIndex, hardwareAngle, regions, sensorKeys } from './hardware'
+import { angleStatus, channelLoadIndex, hardwareAngle, regions, request, sensorKeys } from './hardware'
 import type { Device } from './hardware'
 import { HardwarePressure } from './hardware-pressure'
 import { ExerciseDemo } from './exercise-demo'
@@ -27,7 +27,7 @@ function simulatedSample(assignment: Assignment, ms: number, epoch: number): Sam
 
 type Runtime = {
   clock: Clock; assignment?: Assignment; started: number; after: number; rep: RepState; measurements: Sample[]
-  events: EventEntry[]; peak: number | null; lastHardware: number; lastCountMs: number; limits: AlertState; alert: string; conditions: Set<string>; lastHeel?: number; lost: boolean; id: string; deviceId?: string
+  events: EventEntry[]; peak: number | null; lastHardware: number; lastCountMs: number; limits: AlertState; alert: string; conditions: Set<string>; lastHeel?: number; lost: boolean; id: string; deviceId?: string; lastPacket?: string
 }
 function initialRuntime(): Runtime {
   return { clock: ready, started: 0, after: 0, rep: emptyRep, measurements: [], events: [], peak: null,
@@ -39,26 +39,28 @@ function addEvent(run: Runtime, source: Mode, title: string, description: string
   run.events.push({ time: new Date().toISOString(), title, description, severity, source })
 }
 
-function beep(context: AudioContext | null) {
+function beep(context: AudioContext | null, delay = 0) {
   if (context?.state !== 'running') return
   const tone = context.createOscillator()
   const volume = context.createGain()
   tone.frequency.value = 660
-  volume.gain.setValueAtTime(0.13, context.currentTime)
-  volume.gain.exponentialRampToValueAtTime(0.001, context.currentTime + 0.21)
+  const start = context.currentTime + delay
+  volume.gain.setValueAtTime(0.13, start)
+  volume.gain.exponentialRampToValueAtTime(0.001, start + 0.21)
   tone.connect(volume).connect(context.destination)
-  tone.start()
-  tone.stop(context.currentTime + 0.22)
+  tone.start(start)
+  tone.stop(start + 0.22)
 }
 
 function limitsFor(assignment: Assignment, angle: number | null, device: Device | null): LimitSignal[] {
-  const { angleLimit, loadLimit } = sessionSettings(assignment)
+  const { angleLimit, angleEnabled, loadLimits } = sessionSettings(assignment)
   return [
-    { key: 'angle', label: 'Knee angle', value: angle, limit: angleLimit, margin: resetMargin.angle, unit: 'degrees' },
-    ...(device && loadLimit != null ? sensorKeys.map((key, index) => ({
-      key, label: regions[index] + ' load index', value: channelLoadIndex(device, key),
-      limit: loadLimit, margin: resetMargin.load, unit: 'index units',
-    })) : []),
+    ...(angleEnabled ? [{ key: 'angle', label: 'Knee angle', value: angle, limit: angleLimit, margin: resetMargin.angle, unit: 'degrees' }] : []),
+    ...(device ? sensorKeys.flatMap((key, index) => {
+      const limit = loadLimits[key]
+      return limit == null ? [] : [{ key, label: regions[index] + ' load index', value: channelLoadIndex(device, key),
+        limit, margin: resetMargin.load, unit: 'index units' }]
+    }) : []),
   ]
 }
 
@@ -67,9 +69,11 @@ const initialScreen = { recordId: '', sampleCount: 0, alert: '', clock: ready, c
 
 export function LiveSession({ visible }: { visible: boolean }) {
   const workspace = useWorkspace()
-  const { mode, plan, sample, device, sessionActive, setSessionActive, saveSession, selectedId, setSelectedId, setActiveEvents, displayDevice, pending, syncFailed, retrySessions } = workspace
+  const { mode, plan, sample, device, sessionActive, setSessionActive, saveSession, selectedId, setSelectedId, setActiveEvents, displayDevice, pending, syncFailed, retrySessions, phoneKey, expo, historyBusy, online } = workspace
   const [params, setParams] = useSearchParams()
   const selection = params.get('exercise') ?? ''
+  const lastIntent = useRef('')
+  const phone = useRef('')
   const [watch, setWatch] = useState(false)
   const [sound, setSound] = useState('Muted')
   const audio = useRef<AudioContext | null>(null)
@@ -79,7 +83,7 @@ export function LiveSession({ visible }: { visible: boolean }) {
   const runtime = useRef<Runtime>(initialRuntime())
   const latestHardware = useRef<Sample | null>(null)
   const selected = plan.find(row => row.id === (visible && selection ? selection : selectedId)) ??
-    (mode === 'DEMO' ? plan[1] ?? plan[0] : undefined)
+    (!selection && mode === 'DEMO' ? plan[1] ?? plan[0] : undefined)
   const activeSelection = selected?.id
   useEffect(() => {
     if (visible && activeSelection) setSelectedId(activeSelection)
@@ -96,6 +100,7 @@ export function LiveSession({ visible }: { visible: boolean }) {
     } catch { setSound('Sound unavailable') }
   }
 
+  useEffect(() => { phone.current = expo?.enabled ? phoneKey : '' }, [phoneKey, expo?.enabled])
   useEffect(() => { latestHardware.current = mode === 'HARDWARE' ? sample : null; packet.current = mode === 'HARDWARE' ? device : null }, [mode, sample, device])
 
 
@@ -110,30 +115,44 @@ export function LiveSession({ visible }: { visible: boolean }) {
       const hardware = latestHardware.current
       const input = mode === 'DEMO' ? simulatedSample(current, ms, run.started) : hardware?.deviceId === run.deviceId ? hardware : null
       const captured = input ? Date.parse(input.timestamp) : -Infinity
+      const deviceSample = mode === 'HARDWARE' ? packet.current : null
+      const incoming = deviceSample?.packet
+      const packetId = incoming ? JSON.stringify([incoming.boot_id, incoming.sequence]) : undefined
       if (mode === 'HARDWARE' && !input) {
         if (!run.lost) addEvent(run, mode, 'Telemetry unavailable', 'Waiting for a fresh hardware sample.', 'Notice')
         run.lost = true
         run.alert = ''
         run.rep = resetMovement(run.rep)
-      } else if (input && (mode === 'DEMO' || (captured > run.lastHardware && captured >= run.after))) {
+      } else if (input && (mode === 'DEMO' || (packetId && packetId !== run.lastPacket && captured > run.lastHardware && captured >= run.after))) {
         if (run.lost) addEvent(run, mode, 'Signal recovered', current.name + ' | Fresh telemetry at ' + input.timestamp)
         run.lost = false
         run.lastHardware = captured
+        run.lastPacket = packetId
         run.measurements.push(input)
         if (run.measurements.length > 3600) run.measurements.shift()
         if (input.angle != null) {
           run.peak = run.peak == null ? input.angle : Math.max(run.peak, input.angle)
         }
-        const deviceSample = mode === 'HARDWARE' ? packet.current : null
         const signals = limitsFor(current, input.angle, deviceSample)
         const raised = evaluateLimits(run.limits, captured, signals)
         if (raised.length) {
           const descriptions = raised.map(signal => signal.label + ' ' + signal.value + ' reached limit ' + signal.limit + ' ' + signal.unit)
-          raised.forEach((signal, index) => addEvent(run, mode, signal.label + ' limit reached',
-            current.name + ' | ' + descriptions[index] + ' | sample ' + input.timestamp, 'Notice'))
+          raised.forEach((signal, index) => {
+            addEvent(run, mode, signal.label + ' limit reached',
+              current.name + ' | ' + descriptions[index] + ' | sample ' + input.timestamp + ' | session ' + run.id, 'Notice')
+            if (!muted.current) beep(audio.current, index * .24)
+            const currentPacket = deviceSample?.packet
+            if (phone.current && currentPacket) void request('/phone/crossing', {
+              method: 'POST', headers: { 'Content-Type': 'application/json', 'X-KneeCare-Phone-Key': phone.current },
+              body: JSON.stringify({ session: run.id, boot: currentPacket.boot_id, sequence: currentPacket.sequence,
+                channel: signal.key, value: signal.value, limit: signal.limit }),
+            }).catch(() => { /* Local alert already recorded. Delivery status is available in Device settings. */ })
+          })
           run.alert = descriptions.join(' / ') + ' | ' + new Date(captured).toLocaleTimeString()
-          if (!muted.current) beep(audio.current)
-        } else if (!run.limits.latched.size) run.alert = ''
+        } else {
+          run.alert = signals.filter(signal => signal.value != null && run.limits.latched.has(signal.key))
+            .map(signal => signal.label + ' ' + signal.value + ' | limit ' + signal.limit + ' ' + signal.unit).join(' / ')
+        }
         if (deviceSample?.packet) {
           const notes = sensorKeys.flatMap((key, index) => deviceSample.packet?.fsr[key]?.error === 'rail_or_range'
             ? [regions[index] + ' channel saturated or out of range'] : [])
@@ -172,19 +191,20 @@ export function LiveSession({ visible }: { visible: boolean }) {
     const now = performance.now()
     const current = selected
     if (action === 'start') {
-      if (!current || (mode === 'HARDWARE' && device.state !== 'connected')) return
+      if (historyBusy || runtime.current.clock.phase === 'running' || runtime.current.clock.phase === 'paused' || !current || (mode === 'HARDWARE' && device.state !== 'connected')) return
       const started = Date.now()
-      runtime.current = { ...initialRuntime(), assignment: sessionSettings(current), started, after: Math.max(started, Date.parse(sample?.timestamp ?? '') || 0),
+      const settings = sessionSettings(current)
+      runtime.current = { ...initialRuntime(), assignment: settings, started, after: Math.max(started, Date.parse(sample?.timestamp ?? '') || 0),
         limits: newAlertState(Math.max(started, Date.parse(sample?.timestamp ?? '') || 0)),
         id: crypto.randomUUID(), deviceId: device.packet?.device_id, clock: transition(ready, action, now) }
       addEvent(runtime.current, mode, 'Session started', current.name)
-      const settings = sessionSettings(current)
       addEvent(runtime.current, mode, 'Session thresholds', current.name + ' | Target ' + settings.min + '-' + settings.max +
-        ' degrees | Upper alert ' + settings.angleLimit + ' degrees | Load limit ' + (settings.loadLimit ?? 'off') +
-        ' | Hold ' + settings.hold + ' s | Reps ' + settings.reps)
+        ' degrees | Upper alert ' + (settings.angleEnabled ? settings.angleLimit + ' degrees' : 'off') +
+        ' | Load limits ' + sensorKeys.map((key, index) => regions[index] + ' ' + (settings.loadLimits[key] ?? 'off')).join(', ') +
+        ' | Rest ' + settings.rest + ' s | Hold ' + settings.hold + ' s | Reps ' + settings.reps)
       setActiveEvents([...runtime.current.events])
       setSessionActive(true)
-      setScreen({ ...initialScreen, clock: runtime.current.clock, events: [...runtime.current.events], assignment: current })
+      setScreen({ ...initialScreen, clock: runtime.current.clock, events: [...runtime.current.events], assignment: settings })
       return
     }
     const run = runtime.current
@@ -194,7 +214,7 @@ export function LiveSession({ visible }: { visible: boolean }) {
     run.clock = next
     run.alert = ''
     run.after = Math.max(Date.now(), Date.parse(sample?.timestamp ?? '') || 0)
-    run.limits = newAlertState(run.after)
+    run.limits.last = Math.max(run.limits.last, run.after)
     run.conditions.clear()
     run.lost = false
     run.lastHeel = undefined
@@ -212,6 +232,19 @@ export function LiveSession({ visible }: { visible: boolean }) {
     setActiveEvents(next.phase === 'completed' ? [] : [...run.events])
     setScreen(value => ({ ...value, alert: '', recordId: next.phase === 'completed' ? run.id : value.recordId, clock: next, hold: run.rep.holdMs, ms: elapsed(next, now), events: [...run.events] }))
   }
+
+  const startFromLink = useEffectEvent(() => {
+    if (!visible || params.get('start') !== '1' || !selected) return
+    if (lastIntent.current === selection) return
+    lastIntent.current = selection
+    setParams({ exercise: selection }, { replace: true })
+    act('start')
+  })
+  const intent = params.get('start')
+  useEffect(() => {
+    if (intent !== '1') lastIntent.current = ''
+    else startFromLink()
+  }, [intent, visible, selected?.id, selection])
 
   const { clock } = screen
   const locked = clock.phase === 'running' || clock.phase === 'paused'
@@ -236,26 +269,33 @@ export function LiveSession({ visible }: { visible: boolean }) {
         {locked && <p>{clock.phase === 'running' ? 'Recording' : 'Recording paused'} | {target.name} | {screen.sampleCount} samples</p>}
         {screen.recordId && <p>{pending.includes(screen.recordId) ? (syncFailed ? 'Save failed. Record queued locally.' : 'Waiting for backend confirmation.') : 'Saved to backend.'}
           {syncFailed && pending.includes(screen.recordId) && <button className="secondary" onClick={retrySessions}>Retry save</button>}</p>}
-        {watch && <ExerciseDemo key={target.id} id={target.id} name={target.name} />}
+        {watch && <><ExerciseDemo key={target.id} id={target.id} name={target.name} />{!locked && <button className="secondary" disabled={historyBusy || (mode === "HARDWARE" && device.state !== "connected")} onClick={() => act("start")}>Start this exercise</button>}</>}
         <p className="muted">{target.instructions}</p>
         <p>{target.min}–{target.max}° target · {target.reps} reps · {target.hold}s hold · {target.rest}s rest</p>
-        <p>Upper alert {sessionSettings(target).angleLimit} degrees | Load limit {sessionSettings(target).loadLimit ?? 'off'}</p>
+        <p>Upper alert {sessionSettings(target).angleEnabled ? sessionSettings(target).angleLimit + ' degrees' : 'off'}.
+          {' '}{sensorKeys.map((key, index) => regions[index] + ': ' + (sessionSettings(target).loadLimits[key] ?? 'off')).join(' / ')} Load index units.</p>
         <p role="status">{clock.outcome ?? clock.phase} · Active time {(screen.ms / 1000).toFixed(1)} s</p>
         {automaticCounting(target.id) ? <><p>Repetitions {screen.count}/{target.reps} · Remaining {Math.max(0, target.reps - screen.count)}</p>
         <p>Hold {(screen.hold / 1000).toFixed(1)} s · Rest left {(screen.rest / 1000).toFixed(1)} s</p></> : <p>Automatic counting unavailable for this movement. This session records observations only.</p>}
         {mode === 'HARDWARE' && device.state !== 'connected' && <p className="muted">Waiting for fresh telemetry.</p>}
         <div className="actions">
-          {!locked && <button className="primary" disabled={!plan.length || (mode === 'HARDWARE' && device.state !== 'connected')} onClick={() => act('start')}>Start {mode === 'DEMO' ? 'simulated' : 'hardware'} session</button>}
+          {!locked && <button className="primary" disabled={historyBusy || !plan.length || (mode === 'HARDWARE' && device.state !== 'connected')} onClick={() => act('start')}>Start {mode === 'DEMO' ? 'simulated' : 'hardware'} session</button>}
           {clock.phase === 'running' && <button className="primary" onClick={() => act('pause')}>Pause</button>}
           {clock.phase === 'paused' && <button className="primary" onClick={() => act('resume')}>Resume</button>}
           {locked && <><button className="secondary" onClick={() => act('end')}>End session</button><button className="secondary" onClick={() => act('cancel')}>Cancel session</button></>}
           {clock.phase === 'completed' && <Link className="text-link" to="/progress">View session records</Link>}
-        </div></> : <p>{plan.length ? 'Choose an exercise to start.' : 'No exercises assigned for ' + mode + '.'} <Link className="text-link" to="/plan">Open rehabilitation plan</Link></p>}
+        </div></> : <p>{selection ? "Assign this exercise in the plan before starting." : plan.length ? 'Choose an exercise to start.' : 'No exercises assigned for ' + mode + '.'} <Link className="text-link" to="/plan">Open rehabilitation plan</Link></p>}
     </section><section className="panel"><h2>Estimated knee angle</h2>
       <p className="muted">{angle == null ? feedback : angle.toFixed(1) + '° · ' + feedback} · Unvalidated</p>
       {points.some(point => point.angle != null) && <AngleChart points={points} guides={target ? [target.min, target.max, sessionSettings(target).angleLimit] : []} unit="Estimated knee angle" timeLabel="Sample time" />}</section>
-    <section className="panel"><h2>Plantar loading · {mode}</h2>{mode === 'HARDWARE' ? <HardwarePressure device={displayDevice} marker={target ? sessionSettings(target).loadLimit : null} /> : <PressureBars readings={screen.sample?.pressure ?? []} />}</section>
-    <section className="panel"><h2>Session Monitor</h2><p>Offline rules. Rearm below the reset boundary. The margin is 3 degrees for angle and 1,000 index units for load, capped at half the limit.</p>
+    <section className="panel"><h2>Plantar loading · {mode}</h2>{mode === 'HARDWARE' ? <HardwarePressure device={displayDevice} markers={target ? sessionSettings(target).loadLimits : {}} /> : <PressureBars readings={screen.sample?.pressure ?? []} />}</section>
+    <section className="panel"><h2>Session Monitor</h2>
+      <p>{target?.name ?? 'No exercise selected'} | {mode === 'DEMO' ? 'Simulated data' : device.state === 'connected' ? 'Fresh telemetry' : 'Waiting for fresh telemetry'}.
+        {' '}{mode === 'HARDWARE' && angle == null ? angleStatus(device) : ''}</p>
+      <p>Readiness: {online ? 'API available' : 'API unavailable'} | {sound} | Phone {phoneKey && expo?.enabled ? 'enabled' : 'off'}</p>
+      {mode === 'HARDWARE' && <p>FSR baseline: {sensorKeys.map((key, index) => regions[index] + ' ' +
+        (device.state === 'connected' ? device.packet?.fsr[key]?.calibration ?? 'unavailable' : 'unavailable')).join(' / ')}</p>}
+      <p>Offline rules run while this dashboard is open. Rearm below the reset boundary. The margin is 3 degrees for angle and 1,000 index units for load, capped at half the limit.</p>
       <div className="actions"><button className="secondary" onClick={() => void enableSound()}>Enable sound / Test beep</button>
       <button className="secondary" onClick={() => { muted.current = true; setSound('Muted') }}>Mute</button><span>{sound}</span></div>
       {screen.alert && <p className="notice" role="alert">{screen.alert}</p>}<EventList events={[...screen.events].reverse()} /></section></div></>

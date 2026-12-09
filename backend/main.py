@@ -1,4 +1,6 @@
-﻿import os
+import os
+import time
+from threading import Lock
 import secrets
 import sqlite3
 from contextlib import asynccontextmanager, contextmanager
@@ -6,11 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from .schemas import DeviceStatus, Event, Mode, Plan, Sample, Session, SessionSummary, Telemetry
+from .phone import telegram_sender
+from .schemas import HistoryClear, PhoneCrossing, PhoneSettings, DeviceStatus, Event, Mode, Plan, Sample, Session, SessionSummary, Telemetry
 
 DEFAULT_DB = Path(__file__).with_name("kneecare.sqlite3")
 MAX_BODY = 5 * 1024 * 1024
@@ -22,7 +25,7 @@ EXERCISES = [
 ]
 
 
-def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_token=None):
+def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_token=None, send_phone=telegram_sender):
     db_path = db_path or os.getenv("KNEECARE_DB", str(DEFAULT_DB))
     stale_seconds = stale_seconds if stale_seconds is not None else float(os.getenv("KNEECARE_STALE_SECONDS", "5"))
     if stale_seconds <= 0:
@@ -30,6 +33,16 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
     telemetry_token = telemetry_token if telemetry_token is not None else os.getenv("KNEECARE_TELEMETRY_TOKEN", "")
 
     plan_token = plan_token if plan_token is not None else os.getenv("KNEECARE_PLAN_TOKEN", "")
+
+    bot_token = os.getenv("KNEECARE_TELEGRAM_BOT_TOKEN", "")
+    chat_id = os.getenv("KNEECARE_TELEGRAM_CHAT_ID", "")
+    phone_key = ""
+    phone_cooldown = 10
+    phone_lock = Lock()
+
+    def authorize_admin(token):
+        if not plan_token or not secrets.compare_digest(token, plan_token):
+            raise HTTPException(403, "Administrator authorization required")
 
     @contextmanager
     def database():
@@ -60,6 +73,10 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
                 CREATE TABLE IF NOT EXISTS session (
                     id TEXT PRIMARY KEY, source TEXT NOT NULL, recorded REAL NOT NULL, payload TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS history_clear (source TEXT PRIMARY KEY, cleared_at REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS phone_notice (
+                    id TEXT PRIMARY KEY, channel TEXT NOT NULL, queued REAL NOT NULL, state TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS event (
                     id INTEGER PRIMARY KEY, source TEXT NOT NULL, recorded REAL NOT NULL, payload TEXT NOT NULL
                 );
@@ -71,7 +88,7 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
         CORSMiddleware,
         allow_origins=os.getenv("KNEECARE_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(","),
         allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Content-Type", "X-KneeCare-Token", "X-KneeCare-Plan-Token"],
+        allow_headers=["Content-Type", "X-KneeCare-Token", "X-KneeCare-Plan-Token", "X-KneeCare-Phone-Key"],
     )
 
     @app.middleware("http")
@@ -159,6 +176,10 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
     def save_session(record: Session):
         payload = record.model_dump_json()
         with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cutoff = db.execute("SELECT cleared_at FROM history_clear WHERE source=?", (record.source,)).fetchone()
+            if cutoff and record.date.timestamp() <= cutoff[0]:
+                raise HTTPException(410, "Session predates the last history clear")
             inserted = db.execute("INSERT OR IGNORE INTO session VALUES (?,?,?,?)",
                                   (record.id, record.source, record.date.timestamp(), payload))
             if inserted.rowcount:
@@ -191,6 +212,102 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
         with database() as db:
             rows = db.execute("SELECT payload FROM event WHERE source=? ORDER BY recorded DESC LIMIT 500", (source,)).fetchall()
         return [Event.model_validate_json(row[0]) for row in rows]
+
+    def history_counts(db, source):
+        rows = db.execute("SELECT payload FROM session WHERE source=?", (source,)).fetchall()
+        records = [Session.model_validate_json(row[0]) for row in rows]
+        return {"sessions": len(records), "samples": sum(len(row.measurements) for row in records),
+                "events": db.execute("SELECT COUNT(*) FROM event WHERE source=?", (source,)).fetchone()[0],
+                "rom": sum(row.peak is not None for row in records)}
+
+    @app.get("/api/history/preview")
+    def history_preview(source: Mode):
+        with database() as db:
+            return history_counts(db, source)
+
+    @app.post("/api/history/clear")
+    def clear_history(payload: HistoryClear, token: Annotated[str, Header(alias="X-KneeCare-Plan-Token")] = ""):
+        if payload.confirmation != "CLEAR " + payload.source:
+            raise HTTPException(422, "Confirm the selected history scope")
+        if payload.source == "HARDWARE":
+            authorize_admin(token)
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            counts = history_counts(db, payload.source)
+            cutoff = time.time()
+            db.execute("INSERT OR REPLACE INTO history_clear VALUES (?,?)", (payload.source, cutoff))
+            db.execute("DELETE FROM event WHERE source=?", (payload.source,))
+            db.execute("DELETE FROM session WHERE source=?", (payload.source,))
+        return {**counts, "cleared_at": cutoff}
+
+    @app.get("/api/history/cutoffs")
+    def history_cutoffs():
+        with database() as db:
+            return dict(db.execute("SELECT source,cleared_at FROM history_clear").fetchall())
+
+    @app.get("/api/expo")
+    def expo():
+        with database() as db:
+            latest = db.execute("SELECT state FROM phone_notice ORDER BY queued DESC LIMIT 1").fetchone()
+        return {"configured": bool(bot_token and chat_id), "enabled": bool(phone_key),
+                "cooldown": phone_cooldown, "last": latest[0] if latest else None}
+
+    @app.put("/api/phone/settings")
+    def phone_settings(settings: PhoneSettings, token: Annotated[str, Header(alias="X-KneeCare-Plan-Token")] = ""):
+        authorize_admin(token)
+        if settings.enabled and not (bot_token and chat_id):
+            raise HTTPException(409, "Set the private Telegram bot and chat configuration first")
+        nonlocal phone_key, phone_cooldown
+        with phone_lock:
+            phone_key = secrets.token_urlsafe(32) if settings.enabled else ""
+            phone_cooldown = settings.cooldown
+            return {"key": phone_key}
+
+    def finish_notice(identifier, message, capability):
+        with phone_lock:
+            allowed = bool(phone_key) and secrets.compare_digest(phone_key, capability)
+        status = "disabled"
+        if allowed:
+            try:
+                status = "provider accepted" if send_phone(bot_token, chat_id, message) else "provider rejected"
+            except Exception:
+                status = "provider request failed"
+        with database() as db:
+            db.execute("UPDATE phone_notice SET state=? WHERE id=?", (status, identifier))
+
+    def queue_notice(tasks, identifier, channel, message, capability):
+        with phone_lock:
+            if not phone_key:
+                return {"state": "disabled"}
+            if not secrets.compare_digest(phone_key, capability):
+                raise HTTPException(403, "Enable phone notifications in this browser first")
+            now = time.time()
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM phone_notice WHERE id=?", (identifier,)).fetchone():
+                    return {"state": "duplicate"}
+                last = db.execute("SELECT queued FROM phone_notice WHERE channel=? AND state NOT IN ('cooldown','disabled') ORDER BY queued DESC LIMIT 1", (channel,)).fetchone()
+                state = "cooldown" if last and now - last[0] < phone_cooldown else "queued"
+                db.execute("INSERT INTO phone_notice VALUES (?,?,?,?)", (identifier, channel, now, state))
+            if state == "queued":
+                tasks.add_task(finish_notice, identifier, message, capability)
+            return {"state": state}
+
+    @app.post("/api/phone/test")
+    def phone_test(tasks: BackgroundTasks, token: Annotated[str, Header(alias="X-KneeCare-Plan-Token")] = ""):
+        authorize_admin(token)
+        return queue_notice(tasks, secrets.token_hex(16), "test", "KneeCare test notification", phone_key)
+
+    @app.post("/api/phone/crossing")
+    def phone_crossing(payload: PhoneCrossing, tasks: BackgroundTasks,
+                       key: Annotated[str, Header(alias="X-KneeCare-Phone-Key")] = ""):
+        if payload.value < payload.limit:
+            raise HTTPException(422, "Crossing value must reach its limit")
+        identifier = f"{payload.session}:{payload.boot}:{payload.sequence}:{payload.channel}"
+        label = payload.channel.replace("_", " ")
+        unit = "degrees" if payload.channel == "angle" else "relative load index"
+        return queue_notice(tasks, identifier, payload.channel,
+                            f"KneeCare bench alert | {label}: {payload.value:g} reached {payload.limit:g} {unit}", key)
 
     return app
 

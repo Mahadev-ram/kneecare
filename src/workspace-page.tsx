@@ -4,6 +4,9 @@ import { AngleChart, Trend } from './charts'
 import { library } from './demo'
 import { ExerciseDemo } from './exercise-demo'
 import { ApiError, angleStatus, hardwareAngle, imuAccelerationX, imuStatus, request } from './hardware'
+import { ThresholdFields } from './threshold-fields'
+import { HistoryReset } from './history-reset'
+import { PhoneSetup } from './phone-setup'
 import { CalibrationGuide } from './calibration-guide'
 import { HardwarePressure } from './hardware-pressure'
 import { EventList, PressureBars } from './overview'
@@ -24,7 +27,7 @@ function ExerciseLibrary() {
         {!automaticCounting(item.id) && <p className="muted">Automatic counting unavailable for this movement.</p>}
         <small className="muted">Example requiring clinician approval · {assigned ? 'Assigned in ' + mode : 'Unassigned'}</small>
         {assigned && <p>{assigned.min}–{assigned.max}° · {assigned.reps} reps · {assigned.hold}s hold · {assigned.rest}s rest</p>}
-        {assigned && <Link className="text-link" to={'/session?exercise=' + item.id}>Select for session</Link>}
+        {assigned && <Link className="text-link" to={'/session?start=1&exercise=' + encodeURIComponent(item.id)}>Start this exercise</Link>}
       </section>
     })}</div> : <p className="muted">No exercises match this search.</p>}</>
 }
@@ -35,7 +38,7 @@ const fields = [
 ] as const
 
 function PlanEditor() {
-  const { plan, mode, savePlan, sessionActive } = useWorkspace()
+  const { plan, mode, savePlan, sessionActive, device } = useWorkspace()
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState<Assignment[]>([])
   const [error, setError] = useState('')
@@ -50,11 +53,11 @@ function PlanEditor() {
   }
   return <section className="panel"><h2>{mode === 'DEMO' ? 'Foundation mobility · DEMO' : 'Local hardware plan'}</h2>
     <p className="muted">{mode === 'DEMO' ? 'Illustrative targets and exercises require clinician approval for real use.' : 'Enter targets supplied by the treating clinician. Saving requires the local administrator token.'}</p>
-    <p className="muted">Bench presets are engineering demonstration settings. Alert overrides are stored in this browser.</p>
+    <p className="muted">Bench presets are engineering demonstration settings. Changes apply to the next session.</p>
     {editing ? <form onSubmit={async event => {
       event.preventDefault()
       if (draft.some(row => (row.angleLimit != null && (!Number.isFinite(row.angleLimit) || row.angleLimit <= 0 || row.angleLimit > 180)) ||
-        (row.loadLimit != null && (!Number.isFinite(row.loadLimit) || row.loadLimit <= 0 || row.loadLimit > 32767)))) {
+        (row.loadLimit != null && (!Number.isFinite(row.loadLimit) || row.loadLimit <= 0 || row.loadLimit > 32767)) || Object.values(row.loadLimits ?? {}).some(value => value != null && (!Number.isFinite(value) || value <= 0 || value > 32767)))) {
         setError('Use an upper alert from 1 to 180 degrees and a positive load limit up to 32,767.')
         return
       }
@@ -83,14 +86,8 @@ function PlanEditor() {
             const value = event.currentTarget.valueAsNumber
             setDraft(previous => previous.map(row => row.id === item.id ? { ...row, [key]: value } : row))
           }} /></label>)}
-          <label>Upper angle alert (degrees)<input type="number" step="any" placeholder="Uses target maximum" value={item.angleLimit ?? ''} onChange={event => {
-            const value = event.currentTarget.valueAsNumber
-            setDraft(previous => previous.map(row => row.id === item.id ? { ...row, angleLimit: Number.isNaN(value) ? undefined : value } : row))
-          }} /></label>
-          <label>Relative load limit<input type="number" step="any" placeholder="Optional" value={item.loadLimit ?? ''} onChange={event => {
-            const value = event.currentTarget.valueAsNumber
-            setDraft(previous => previous.map(row => row.id === item.id ? { ...row, loadLimit: Number.isNaN(value) ? null : value } : row))
-          }} /></label>
+          <ThresholdFields item={item} device={mode === 'HARDWARE' ? device : null}
+            update={patch => setDraft(previous => previous.map(row => row.id === item.id ? { ...row, ...patch } : row))} />
         </div><button type="button" className="secondary" onClick={() => setDraft(draft.filter(row => row.id !== item.id))}>Remove {item.name}</button>
       </fieldset>)}
       {available.length > 0 && <div className="add-exercise"><label>Add an exercise<select value={candidate || available[0].id} onChange={event => setCandidate(event.target.value)}>{available.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select></label>
@@ -100,7 +97,7 @@ function PlanEditor() {
       <div className="actions"><button type="submit" className="primary" disabled={saving}>Save plan</button><button type="button" className="secondary" disabled={saving} onClick={() => { setEditing(false); setToken("") }}>Cancel editing</button></div>
     </form> : <>
       {!plan.length && <p className="muted">No exercises assigned.</p>}
-      {plan.map(item => <div className="data-row" key={item.id}><div><strong>{item.name}</strong><small>{item.min}–{item.max}° target · {item.hold}s hold · {item.rest}s rest</small></div><span className="badge neutral">{item.reps} reps</span></div>)}
+      {plan.map(item => <div className="data-row" key={item.id}><div><strong>{item.name}</strong><small>{item.min}–{item.max}° target · {item.hold}s hold · {item.rest}s rest</small></div><span className="badge neutral">{item.reps} reps</span><Link className="text-link" to={'/session?start=1&exercise=' + encodeURIComponent(item.id)}>Start this exercise</Link></div>)}
       <div className="actions"><button className="secondary" disabled={sessionActive} onClick={() => { setDraft(plan); setError(''); setEditing(true) }}>Edit plan</button><Link className="text-link" to="/session">Open live session</Link></div>
       {sessionActive && <small>End or cancel the active session before editing targets.</small>}
     </>}
@@ -160,7 +157,7 @@ function Progress() {
         unit={pressureChannel + ' measured voltage'} suffix=" V" timeLabel="Sample time" />
     </>}
     <h2>Recorded events and session thresholds</h2><EventList events={detail.events ?? []} />
-  </section>}</>
+  </section>}<HistoryReset key={mode} onCleared={() => setDetail(null)} /></>
 }
 
 function Pressure() {
@@ -212,7 +209,7 @@ function DevicePage() {
     <p className="muted">At 115200 baud, send z with the mounted IMUs straight and still, or f with all FSR channels unloaded. Calibration progress appears here while telemetry is live.</p>
     <details><summary>Connection troubleshooting</summary><p>Check serial output for Wi-Fi, SNTP, and HTTP errors. Verify the LAN IPv4 address, port 8000, backend bind address, and private-network firewall rule.</p></details>
     <Link className="text-link" to="/pressure">Inspect FSR channels</Link>
-  </section><CalibrationGuide /></>
+  </section><PhoneSetup /><CalibrationGuide /></>
 }
 
 export function WorkspacePage({ title, path }: { title: string; path: string }) {
