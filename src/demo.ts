@@ -6,11 +6,7 @@ export const assignments: Assignment[] = [
   { id: 'slide', name: 'Supine heel slide', min: 55, max: 80, reps: 12, hold: 2, rest: 30, completed: 6, instructions: 'Lie on your back and slide your heel toward you. Return slowly along the same path.' },
   { id: 'flexion', name: 'Seated knee flexion', min: 65, max: 90, reps: 12, hold: 2, rest: 30, completed: 0, instructions: 'Sit with your thigh supported. Slide your foot back beneath the chair and then return to the starting position.' },
 ]
-export const library = [...assignments,
-  { id: 'raise', name: 'Straight-leg raise', instructions: 'With your back supported, lift the straight leg and lower it with control.' },
-  { id: 'curl', name: 'Supported standing knee curl', instructions: 'Hold a stable support. Bend the working knee to bring the heel behind you.' },
-  { id: 'heel-raise', name: 'Seated heel raise', instructions: 'Sit with both feet on the floor. Lift the working heel while keeping the forefoot down.' },
-]
+export const library = [...assignments, { id: 'raise', name: 'Straight-leg raise', instructions: 'With your back supported, lift the straight leg and lower it with control.' }]
 export const regions: Region[] = ['Heel', 'Medial forefoot', 'Lateral forefoot', 'Toe']
 export const demoSource: DataSource = {
   mode: 'DEMO',

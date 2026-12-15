@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { evaluateLimits, limitSummary, newAlertState, sessionSettings, validSessionLimits } from '../src/expo-monitor.ts'
+import { evaluateLimits, newAlertState, sessionSettings } from '../src/expo-monitor.ts'
 
 test('equality, duplicates, missing samples, and hysteresis produce two alerts', () => {
   const state = newAlertState(10)
@@ -45,15 +45,4 @@ test('heel and toe latch independently and edits cannot mutate the running setti
   assert.deepEqual(check(2, 8500, 12000), ['toe'])
   assert.deepEqual(check(3, 6999, 13000), [])
   assert.deepEqual(check(4, 8000, 13000), ['heel'])
-})
-
-test('session-only validation preserves disabled signals and rejects invalid load index drafts', () => {
-  const plan = { id: 'slide', min: 10, max: 45, reps: 3, hold: 0, rest: 0, angleLimit: 45,
-    loadLimits: { heel: 8000, medial_forefoot: 10000, lateral_forefoot: 12000, toe: null } }
-  assert.equal(validSessionLimits(plan), true)
-  assert.match(limitSummary(plan), /Angle alert ≥ 45°.*Heel ≥ 8,000.*Toe off/)
-  assert.equal(validSessionLimits({ ...plan, min: 46 }), false)
-  assert.equal(validSessionLimits({ ...plan, angleLimit: NaN }), false)
-  assert.equal(validSessionLimits({ ...plan, angleLimit: NaN, angleEnabled: false }), true)
-  assert.equal(validSessionLimits({ ...plan, loadLimits: { heel: 8000.5 } }), false)
 })

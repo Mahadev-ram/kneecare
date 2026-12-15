@@ -1,6 +1,5 @@
 ﻿import type { Assignment, Session } from './model.ts'
 export type Mode = 'DEMO' | 'HARDWARE'
-export type HistoryScope = Mode | 'ALL'
 export type EventEntry = { time: string; severity: 'Info' | 'Notice'; title: string; description: string; source: Mode }
 
 export function dailyTotals(plan: Assignment[], records: Session[], day = new Date()) {

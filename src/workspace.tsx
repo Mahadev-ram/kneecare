@@ -7,8 +7,7 @@ import { ApiError, disconnected, hardwareSample, publish, request, statusPath } 
 import type { Device } from './hardware'
 import type { Assignment, Session } from './model'
 import { readStored } from './records'
-import type { EventEntry, HistoryScope, Mode } from './records'
-import { library } from './demo'
+import type { EventEntry, Mode } from './records'
 
 const pollMs = 500
 
@@ -32,7 +31,6 @@ function useWorkspaceState() {
   const [pending, setPending] = useState<string[]>(() => readStored('kneecare-pending', []))
   const [message, setMessage] = useState('')
   const [selectedId, setSelectedId] = useState('')
-  const [sessionDrafts, setSessionDrafts] = useState<Partial<Record<Mode, Record<string, Assignment>>>>({})
   const [activeEvents, setActiveEvents] = useState<EventEntry[]>([])
   const [limits, setLimits] = useState<Partial<Record<Mode, Record<string, Pick<Assignment, 'angleLimit' | 'loadLimit' | 'angleEnabled' | 'loadLimits'>>>>>(() => readStored('kneecare-expo-limits', {}))
   const [expo, setExpo] = useState<{ configured: boolean; enabled: boolean; cooldown: number; last: string | null } | null>(null)
@@ -137,14 +135,6 @@ function useWorkspaceState() {
   }, [online, local, pending, syncAttempt, historyBusy])
 
   const plan = (plans[mode] ?? (mode === 'DEMO' ? assignments : [])).map(row => ({ ...row, ...limits[mode]?.[row.id] }))
-  function sessionExercise(id: string): Assignment | undefined {
-    const exercise = library.find(item => item.id === id)
-    return sessionDrafts[mode]?.[id] ?? plan.find(item => item.id === id) ??
-      (exercise && { ...exercise, min: 10, max: 45, reps: 3, hold: 0, rest: 0, completed: 0, angleLimit: 45, angleEnabled: false })
-  }
-  function updateSessionDraft(item: Assignment, patch: Partial<Assignment>) {
-    setSessionDrafts(previous => ({ ...previous, [mode]: { ...previous[mode], [item.id]: { ...item, ...previous[mode]?.[item.id], ...patch } } }))
-  }
   function recordsFor(source: Mode) {
     const rows = [...remote, ...local, ...(source === 'DEMO' && !cutoffs.DEMO ? demoSessions : [])]
     return [...new Map(rows.filter(row => row.source === source).map(row => [row.id, row])).values()]
@@ -189,7 +179,7 @@ function useWorkspaceState() {
     setExpo(await request<NonNullable<typeof expo>>('/expo'))
   }
 
-  async function clearHistory(source: HistoryScope, confirmation: string, token: string) {
+  async function clearHistory(source: Mode, confirmation: string, token: string) {
     if (sessionActive || historyBusy) throw new Error('Finish the active session first.')
     setHistoryBusy(true)
     try {
@@ -197,18 +187,17 @@ function useWorkspaceState() {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-KneeCare-Plan-Token': token },
         body: JSON.stringify({ source, confirmation }),
       })
-      const kept = local.filter(row => source !== 'ALL' && row.source !== source)
-      const retained = new Set(kept.map(row => row.id))
-      const queue = pending.filter(id => retained.has(id))
-      const next = source === 'ALL' ? { DEMO: result.cleared_at, HARDWARE: result.cleared_at }
-        : { ...cutoffs, [source]: result.cleared_at }
+      const kept = local.filter(row => row.source !== source)
+      const wiped = new Set(local.filter(row => row.source === source).map(row => row.id))
+      const queue = pending.filter(id => !wiped.has(id))
+      const next = { ...cutoffs, [source]: result.cleared_at }
       persist('kneecare-records', kept)
       persist('kneecare-pending', queue)
       persist('kneecare-history-cutoffs', next)
       setLocal(kept)
       setPending(queue)
       setCutoffs(next)
-      setRemote(previous => previous.filter(row => source !== 'ALL' && row.source !== source))
+      setRemote(previous => previous.filter(row => row.source !== source))
     } finally { setHistoryBusy(false) }
   }
 
@@ -228,7 +217,7 @@ function useWorkspaceState() {
   }
 
   const displayDevice = displayMode === 'Steady' && device.state === 'connected' && steady ? steady.device : device
-  return { expo, phoneKey, configurePhone, clearHistory, historyBusy, displayMode, changeDisplay, displayDevice, syncFailed, retrySessions: () => { setSyncFailed(false); retrySync(value => value + 1) }, now, mode, changeMode, device, online, plan, savePlan, records, recordsFor, events, saveSession, pending, message, sessionActive, setSessionActive, selectedId, setSelectedId, setActiveEvents, sessionExercise, updateSessionDraft,
+  return { expo, phoneKey, configurePhone, clearHistory, historyBusy, displayMode, changeDisplay, displayDevice, syncFailed, retrySessions: () => { setSyncFailed(false); retrySync(value => value + 1) }, now, mode, changeMode, device, online, plan, savePlan, records, recordsFor, events, saveSession, pending, message, sessionActive, setSessionActive, selectedId, setSelectedId, setActiveEvents,
     sample: mode === 'DEMO' ? latest : hardwareSample(device) }
 }
 
