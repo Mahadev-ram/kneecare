@@ -37,6 +37,10 @@ Open `http://127.0.0.1:8018/docs` for the interactive API schema. Set these opti
 
 ### Expo monitoring and history
 
+On [Exercise Library](http://127.0.0.1:5178/exercises), choose **View demo** for setup, movement and return. Edit **Session limits**, then select **Use for this session**. The live setup offers **Edit session limits**, **Enable sound / Test beep**, and a start button for the selected exercise. Once started, the recording keeps those settings through finish. See **Progress & Reports → View details → Session limits**. To persist protected Hardware plan settings across sessions, use **Rehabilitation Plan → Edit plan** with the administrator token.
+
+Port 5178 currently listens on laptop loopback. A same-network phone needs a separately authorized LAN bind and a reachable laptop Wi-Fi IPv4 address. Open the laptop address on port 5178 from the phone only after LAN access has been explicitly configured for a trusted network. Optional Telegram notifications do not require opening the dashboard to Wi-Fi clients.
+
 Edit angle and per-channel Load index limits in Rehabilitation Plan. The 25,000 pressure bar is a display scale, and the alerts operate on the full relative Load index. While an alert is active, a valid reading must fall strictly below the limit minus the smaller of half the limit or 3 degrees for angle and 1,000 index units for load.
 
 To enable Telegram, set both Telegram environment variables in the existing backend launch environment, then restart that backend. Open Device & Calibration, enter the administrator token, choose a per-channel cooldown, and select **Enable phone alerts**. Re-enter the token and select **Send test notification**. The dashboard shows whether the provider accepted the request. Check the destination chat for receipt. The open dashboard evaluates alerts during active Hardware sessions, and a browser reload requires enabling phone alerts again. Local monitoring and sound can run without Telegram.

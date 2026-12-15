@@ -6,7 +6,7 @@ import sqlite3
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -214,14 +214,15 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
         return [Event.model_validate_json(row[0]) for row in rows]
 
     def history_counts(db, source):
-        rows = db.execute("SELECT payload FROM session WHERE source=?", (source,)).fetchall()
+        sources = ("DEMO", "HARDWARE") if source == "ALL" else (source, source)
+        rows = db.execute("SELECT payload FROM session WHERE source IN (?,?)", sources).fetchall()
         records = [Session.model_validate_json(row[0]) for row in rows]
         return {"sessions": len(records), "samples": sum(len(row.measurements) for row in records),
-                "events": db.execute("SELECT COUNT(*) FROM event WHERE source=?", (source,)).fetchone()[0],
+                "events": db.execute("SELECT COUNT(*) FROM event WHERE source IN (?,?)", sources).fetchone()[0],
                 "rom": sum(row.peak is not None for row in records)}
 
     @app.get("/api/history/preview")
-    def history_preview(source: Mode):
+    def history_preview(source: Literal["DEMO", "HARDWARE", "ALL"]):
         with database() as db:
             return history_counts(db, source)
 
@@ -229,15 +230,16 @@ def create_app(db_path=None, stale_seconds=None, telemetry_token=None, plan_toke
     def clear_history(payload: HistoryClear, token: Annotated[str, Header(alias="X-KneeCare-Plan-Token")] = ""):
         if payload.confirmation != "CLEAR " + payload.source:
             raise HTTPException(422, "Confirm the selected history scope")
-        if payload.source == "HARDWARE":
+        if payload.source != "DEMO":
             authorize_admin(token)
         with database() as db:
             db.execute("BEGIN IMMEDIATE")
             counts = history_counts(db, payload.source)
             cutoff = time.time()
-            db.execute("INSERT OR REPLACE INTO history_clear VALUES (?,?)", (payload.source, cutoff))
-            db.execute("DELETE FROM event WHERE source=?", (payload.source,))
-            db.execute("DELETE FROM session WHERE source=?", (payload.source,))
+            for source in (("DEMO", "HARDWARE") if payload.source == "ALL" else (payload.source,)):
+                db.execute("INSERT OR REPLACE INTO history_clear VALUES (?,?)", (source, cutoff))
+                db.execute("DELETE FROM event WHERE source=?", (source,))
+                db.execute("DELETE FROM session WHERE source=?", (source,))
         return {**counts, "cleared_at": cutoff}
 
     @app.get("/api/history/cutoffs")

@@ -66,7 +66,7 @@ class FsrChannels(StrictModel):
 
 class Angle(StrictModel):
     degrees: AngleDegrees
-    algorithm: Literal["relative_sagittal_v1", "relative_gravity_dot_v1"]
+    algorithm: Literal["relative_sagittal_v1", "relative_gravity_dot_v1", "relative_hinge_gyro_v1"]
     validation: Literal["unvalidated"]
 
 
@@ -141,7 +141,7 @@ LoadLimit = Annotated[float, Field(gt=0, le=32767)]
 
 
 class HistoryClear(StrictModel):
-    source: Mode
+    source: Literal["DEMO", "HARDWARE", "ALL"]
     confirmation: Name
 
 

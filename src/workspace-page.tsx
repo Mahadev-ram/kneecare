@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { AngleChart, Trend } from './charts'
 import { library } from './demo'
 import { ExerciseDemo } from './exercise-demo'
 import { ApiError, angleStatus, hardwareAngle, imuAccelerationX, imuStatus, request } from './hardware'
-import { ThresholdFields } from './threshold-fields'
+import { SessionLimits, ThresholdFields } from './threshold-fields'
+import { validSessionLimits } from './expo-monitor'
 import { HistoryReset } from './history-reset'
 import { PhoneSetup } from './phone-setup'
 import { CalibrationGuide } from './calibration-guide'
@@ -17,19 +18,28 @@ import { useWorkspace } from './workspace-context'
 
 function ExerciseLibrary() {
   const [query, setQuery] = useState('')
-  const { plan, mode } = useWorkspace()
+  const [params] = useSearchParams()
+  const { mode, sessionActive, sessionExercise } = useWorkspace()
+  const chosen = sessionExercise(params.get('exercise') ?? '')
   const results = library.filter(item => (item.name + ' ' + item.instructions).toLowerCase().includes(query.trim().toLowerCase()))
+  if (chosen) return <><div className="actions library-back"><Link className="text-link" to="/exercises">Back to exercises</Link><a className="text-link" href="#session-limits">Edit limits</a></div>
+    <div className="exercise-detail"><section className="panel"><p className="muted">{mode} · {automaticCounting(chosen.id) ? 'Automatic reps' : 'Observation only'}</p><h2>{chosen.name}</h2>
+      <ExerciseDemo key={chosen.id} id={chosen.id} name={chosen.name} />
+      {sessionActive ? <Link className="primary action-link" to="/session">Return to active session</Link>
+        : <Link className="primary action-link" to={'/session?exercise=' + chosen.id}>Continue to session setup</Link>}
+    </section><div className="panel">
+      <SessionLimits key={chosen.id} item={chosen} />
+      {!sessionActive && <div className="actions">{validSessionLimits(chosen) ? <Link className="primary action-link" to={'/session?exercise=' + chosen.id}>Use for this session</Link>
+        : <small>Correct the limits above before starting.</small>}</div>}
+    </div></div></>
   return <><label className="search-label">Search exercises<input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search by exercise name" /></label>
-    {results.length ? <div className="dashboard-grid">{results.map(item => {
-      const assigned = plan.find(row => row.id === item.id)
-      return <section className="panel" key={item.id}><h2>{item.name}</h2><p>{item.instructions}</p>
-        <ExerciseDemo id={item.id} name={item.name} />
-        {!automaticCounting(item.id) && <p className="muted">Automatic counting unavailable for this movement.</p>}
-        <small className="muted">Example requiring clinician approval · {assigned ? 'Assigned in ' + mode : 'Unassigned'}</small>
-        {assigned && <p>{assigned.min}–{assigned.max}° · {assigned.reps} reps · {assigned.hold}s hold · {assigned.rest}s rest</p>}
-        {assigned && <Link className="text-link" to={'/session?start=1&exercise=' + encodeURIComponent(item.id)}>Start this exercise</Link>}
+    {results.length ? <div className="exercise-cards">{results.map(item =>
+      <section className="panel exercise-card" key={item.id}><ExerciseDemo id={item.id} name={item.name} preview />
+        <span className="badge neutral">{automaticCounting(item.id) ? 'Automatic reps' : 'Observation only'}</span><h2>{item.name}</h2><p>{item.instructions}</p>
+        <div className="actions"><Link className="secondary action-link" to={'/exercises?exercise=' + item.id}>View demo</Link>
+        <Link className="primary action-link" to={sessionActive ? '/session' : '/session?exercise=' + item.id}>{sessionActive ? 'Return to session' : 'Start session'}</Link></div>
       </section>
-    })}</div> : <p className="muted">No exercises match this search.</p>}</>
+    )}</div> : <p className="muted">No exercises match this search.</p>}</>
 }
 
 const fields = [
@@ -56,13 +66,12 @@ function PlanEditor() {
     <p className="muted">Bench presets are engineering demonstration settings. Changes apply to the next session.</p>
     {editing ? <form onSubmit={async event => {
       event.preventDefault()
-      if (draft.some(row => (row.angleLimit != null && (!Number.isFinite(row.angleLimit) || row.angleLimit <= 0 || row.angleLimit > 180)) ||
-        (row.loadLimit != null && (!Number.isFinite(row.loadLimit) || row.loadLimit <= 0 || row.loadLimit > 32767)) || Object.values(row.loadLimits ?? {}).some(value => value != null && (!Number.isFinite(value) || value <= 0 || value > 32767)))) {
-        setError('Use an upper alert from 1 to 180 degrees and a positive load limit up to 32,767.')
-        return
-      }
       if (!draft.every(row => validPlan({ min: row.min, max: row.max, reps: row.reps, hold: row.hold, rest: row.rest }))) {
         setError('Enter an angle range at least 2° wide within 0–180°, 1–250 whole repetitions, hold 0–120 s, and rest 0–600 s.')
+        return
+      }
+      if (!draft.every(validSessionLimits)) {
+        setError('Use an upper alert from 1 to 180 degrees and whole Load index limits from 1 to 32,767.')
         return
       }
       if (saving) return
@@ -156,7 +165,8 @@ function Progress() {
         angle: row.pressure.find(channel => channel.region === pressureChannel)?.voltage ?? null }))}
         unit={pressureChannel + ' measured voltage'} suffix=" V" timeLabel="Sample time" />
     </>}
-    <h2>Recorded events and session thresholds</h2><EventList events={detail.events ?? []} />
+    <h2>Session limits</h2><p className="limit-summary">{detail.events?.find(event => event.title === 'Session thresholds')?.description ?? 'Limits were not recorded for this session.'}</p>
+    <h2>Recorded events</h2><EventList events={detail.events ?? []} />
   </section>}<HistoryReset key={mode} onCleared={() => setDetail(null)} /></>
 }
 
@@ -205,6 +215,8 @@ function DevicePage() {
       ['Thigh IMU', imuStatus(device, 'imu_thigh')], ['Shin IMU', imuStatus(device, 'imu_shin')],
       ['Thigh acceleration X', acceleration('imu_thigh')], ['Shin acceleration X', acceleration('imu_shin')],
       ['Angle pipeline', angleStatus(device)],
+      ['Angle estimator', packet?.angle?.algorithm === 'relative_hinge_gyro_v1' ? 'Relative hinge gyro · unvalidated, may drift'
+        : packet?.angle?.algorithm ?? 'Unavailable'],
     ].map(([label, value]) => <div className="data-row" key={label}><strong>{label}</strong><span className="muted">{value}</span></div>)}
     <p className="muted">At 115200 baud, send z with the mounted IMUs straight and still, or f with all FSR channels unloaded. Calibration progress appears here while telemetry is live.</p>
     <details><summary>Connection troubleshooting</summary><p>Check serial output for Wi-Fi, SNTP, and HTTP errors. Verify the LAN IPv4 address, port 8000, backend bind address, and private-network firewall rule.</p></details>

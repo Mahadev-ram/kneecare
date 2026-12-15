@@ -26,6 +26,44 @@ int main(int argc, char** argv) {
   float filtered = 0;
   for (int i = 0; i < 10; ++i) filtered = matchedSmoothing(filtered, 1, .55f, 50);
   assert(std::fabs(filtered - .45f) < .0001f);
+  ImuSample upper, lower;
+  upper.ok = lower.ok = true;
+  upper.g[2] = 1;
+  lower.g[2] = -2;
+  RelativeHinge hinge;
+  assert(std::isnan(hinge.update(1, 2, 0)));
+  hinge.zero(hingeRate(upper, 3), hingeRate(lower, -3), 0);
+  assert(hinge.update(1, 2, 17) == 0);
+  assert(hinge.update(21, 22, 71) == 0);
+  // Ramp up and down over the ends of a known 45 degree bend.
+  uint32_t sampleMs = 71;
+  for (const unsigned dt : {90u, 110u, 100u, 100u, 100u, 100u, 100u, 100u, 100u, 100u}) {
+    sampleMs += dt;
+    hinge.update(21, 67, sampleMs);
+  }
+  sampleMs += 90;
+  assert(std::fabs(hinge.update(31, 32, sampleMs) - 45) < .001f);
+  sampleMs += 50;
+  assert(std::fabs(hinge.update(-29, -28, sampleMs) - 45) < .001f);
+  assert(std::isnan(hinge.update(1, 2, sampleMs + 151)));
+  assert(std::isnan(hinge.update(1, 2, sampleMs + 170)));
+  hinge.zero(1, 2, sampleMs + 170);
+  assert(std::isnan(hinge.update(hingeRate(missing, 3), 2, sampleMs + 200)));
+  // The legacy absolute difference can decrease on approach to its reference.
+  assert(zeroedGravityAngle(20, 70) == 50);
+  assert(zeroedGravityAngle(69, 70) == 0);
+  assert(zeroedGravityAngle(100, 70) == 30);
+  // Preserve signed direction and the degree scale through a full sweep.
+  hinge.zero(0, 0, 0);
+  for (uint32_t ms = 50; ms <= 5000; ms += 50) {
+    const float flexion = hinge.update(17, 47, ms);
+    assert(std::fabs(flexion - (ms - 25) * .03f) < .002f);
+  }
+  assert(std::fabs(hinge.update(17, -13, 5050) - 149.25f) < .002f);
+  for (uint32_t ms = 5100; ms <= 10050; ms += 50) {
+    const float flexion = hinge.update(-26, -56, ms);
+    assert(std::fabs(flexion - std::fmax(0, 149.25f - (ms - 5050) * .03f)) < .002f);
+  }
   Packet p;
   p.adc = "ads1115";
   p.imu[0].ok = p.imu[1].ok = true;

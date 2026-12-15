@@ -73,18 +73,155 @@ const pages = [
 ]
 async function nav(path, mobile) {
   if (mobile) {
-    await click('document.querySelector(".mobile-toggle")')
+    await js('if (!document.querySelector(".sidebar").classList.contains("open")) document.querySelector(".mobile-toggle").click()')
     await until('document.querySelector(".sidebar").getBoundingClientRect().left >= -0.1')
   }
-  await click('document.querySelector(' + quoted('nav a[href="' + path + '"]') + ')')
+  const item = 'document.querySelector(' + quoted('nav a[href="' + path + '"]') + ')'
+  if (mobile) await js(item + '.click()')
+  else await click(item)
   await until('location.pathname === ' + quoted(path))
   await until(heading(pages.find(row => row[0] === path)[1]))
+  if (mobile) await until('getComputedStyle(document.querySelector(".sidebar")).visibility === "hidden"')
 }
 
 async function screenshot(name) {
   await mkdir('expo-captures', { recursive: true })
   const { data } = await send('Page.captureScreenshot', { format: 'png' })
   await writeFile('expo-captures/' + name + '.png', Buffer.from(data, 'base64'))
+}
+
+async function visibleSetup(readOnly) {
+  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
+  const size = (width, height = 900) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+  const open = async path => {
+    await send('Page.navigate', { url: new URL(path, base).href })
+    await until('location.pathname === ' + quoted(new URL(path, base).pathname))
+  }
+  const labelInput = label => 'Array.from(document.querySelectorAll("main label")).find(node => node.offsetParent && node.textContent.trim() === ' + quoted(label) + ')?.querySelector("input")'
+  const link = title => 'Array.from(document.querySelectorAll("main a")).find(node => node.offsetParent && node.textContent === ' + quoted(title) + ')'
+  for (const width of [1440, 768, 390, 360]) {
+    await size(width, 900)
+    await open('/exercises')
+    await until('document.querySelectorAll(".exercise-card").length === 6')
+    assert.equal(await js('new Set(Array.from(document.querySelectorAll(".exercise-thumbnail polyline"), p => p.getAttribute("points"))).size'), 6)
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
+    if (readOnly && [1440,390].includes(width)) await screenshot('library-after-' + width)
+    await click(link('View demo'))
+    await until(contains('Session limits'))
+    await js('window.scrollTo(0, 0)')
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
+    if (readOnly && [1440,390].includes(width)) await screenshot('exercise-limits-after-' + width)
+    await click(button('Play demonstration'))
+    await until('document.querySelector(".exercise-demo figcaption strong")?.textContent === "Movement phase"')
+    await sleep(200)
+    await click(button('Pause demonstration'))
+    await click(button('Replay'))
+    await until(contains('Return phase'), 5500)
+    await click(link('Use for this session'))
+    await until(heading('Live Session'))
+    await click(button('Edit session limits'))
+    await until(contains('Session limits'))
+    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
+    if (readOnly && [1440,390].includes(width)) await screenshot('session-setup-after-' + width)
+  }
+  if (readOnly) return
+  await size(390)
+  await open('/device')
+  await set('Array.from(document.querySelectorAll("main select")).find(node => Array.from(node.options).some(option => option.value === "HARDWARE"))', 'HARDWARE')
+  await until('JSON.parse(localStorage.getItem("kneecare-mode")) === "HARDWARE"')
+  await size(1440)
+  await nav('/plan', false)
+  await until(contains('Local hardware plan'))
+  await click(button('Edit plan'))
+  await click(button('Use engineering bench preset'))
+  await set(labelInput('Heel (Load index units)'), '7400')
+  await set(labelInput('Administrator token'), 'wrong-test-token')
+  await click(button('Save plan'))
+  await until(contains('Authorization failed'))
+  assert.equal(await js(labelInput('Heel (Load index units)') + '.value'), '7400')
+  await click(button('Cancel editing'))
+  await nav('/device', false)
+  await set(labelInput('Administrator token'), 'expo-qa')
+  await click(button('Enable phone alerts'))
+  await until(contains('Enabled in this browser.'))
+  await size(390)
+  await nav('/exercises', true)
+  await click('document.querySelector(\'a[href="/exercises?exercise=slide"]\')')
+  await until(contains('Session limits'))
+  for (const [name, label, value] of [
+    ['upper angle', 'Upper angle alert (degrees)', '45'],
+    ['Heel', 'Heel (Load index units)', '8000'],
+    ['Medial forefoot', 'Medial forefoot (Load index units)', '10000'],
+    ['Lateral forefoot', 'Lateral forefoot (Load index units)', '12000'],
+  ]) {
+    await click(labelInput('Enable ' + name + ' alert'))
+    await set(labelInput(label), value)
+  }
+  const imu = { connected: true, accel_m_s2: {x:0,y:0,z:9.81}, gyro_deg_s: {x:0,y:0,z:0} }
+  let sequence = 0, boot = String(Date.now())
+  async function post(index, angle = null, zero = angle == null ? 'failed' : 'calibrated') {
+    const sensor = value => ({ status:'ok',raw:500,voltage_v:3.2,calibration:'calibrated',baseline_v:0,adjusted_v:value * 4.096 / 32767 })
+    const data = { device_id:'expo-visible', boot_id:boot, firmware_version:'qa', sequence:sequence++, timestamp:new Date().toISOString(), source:'HARDWARE',
+      imu_thigh:imu, imu_shin:imu, angle:angle == null ? null : { degrees:angle,algorithm:'relative_gravity_dot_v1',validation:'unvalidated' },
+      calibration:{ imu:zero,fsr:'calibrated',progress:100 }, fsr:{ heel:sensor(index), toe:sensor(21000),
+        medial_forefoot:{status:'ok',raw:500,voltage_v:1,calibration:'uncalibrated'}, lateral_forefoot:{status:'invalid',error:'rail_or_range'} } }
+    const response = await fetch(api + 'api/telemetry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+    assert.equal(response.status,202,await response.text())
+    await sleep(700)
+  }
+  await post(7999, 0)
+  await click(link('Use for this session'))
+  await until(contains('0.0°'))
+  await click(button('Enable sound / Test beep'))
+  await until(contains('Sound enabled'))
+  await click(button('Start hardware session'))
+  await until(contains('Recording | Supine heel slide'))
+  const crossings = () => js('Array.from(document.querySelectorAll(".event-list strong")).filter(node => node.offsetParent && node.textContent === "Heel load index limit reached").length')
+  await post(7999)
+  await until(contains('Straight-leg zero calibration failed'))
+  assert.equal(await crossings(),0)
+  await post(8000)
+  await sleep(300)
+  assert.equal((await (await fetch(api + 'api/expo')).json()).last, 'provider request failed')
+  await post(9100)
+  assert.equal(await crossings(),1)
+  boot += '-reboot'; sequence = 0
+  await post(9500)
+  assert.equal(await crossings(),1)
+  await post(6900)
+  await post(8000)
+  assert.equal(await crossings(),2)
+  await click(button('Pause'))
+  await post(6500)
+  await click(button('Resume'))
+  await post(9000)
+  assert.equal(await crossings(),2)
+  await until(contains('Waiting for fresh telemetry.'), 8000)
+  await click(button('End session'))
+  await until(contains('Saved to backend.'))
+  const phone = await (await fetch(api + 'api/expo')).json()
+  assert.equal(phone.last, 'cooldown') // The second crossing is inside the test cooldown.
+  await nav('/exercises', true)
+  await click('document.querySelector(\'a[href="/exercises?exercise=heel-raise"]\')')
+  await click(labelInput('Enable Heel alert'))
+  await set(labelInput('Heel (Load index units)'), '12000')
+  await post(8000)
+  await click(link('Use for this session'))
+  await click(button('Start hardware session'))
+  await until(contains('observations only'))
+  await post(12000)
+  assert.equal(await crossings(),1)
+  await click(button('End session'))
+  await until(contains('Saved to backend.'))
+  await nav('/progress', true)
+  await send('Page.reload')
+  await until(heading('Progress & Reports'))
+  await click('Array.from(document.querySelectorAll("main .data-row")).find(row => row.innerText.includes("Supine heel slide")).querySelector("button")')
+  await until(contains('Upper alert 45 degrees') + ' && ' + contains('Load limits Heel 8000, Medial forefoot 10000, Lateral forefoot 12000, Toe off'))
+  const rows = await (await fetch(api + 'api/sessions?source=HARDWARE')).json()
+  assert.equal(rows.find(row => row.assignmentId === 'slide').events.filter(event => event.title.endsWith('limit reached')).length, 2)
+  assert.equal(rows.find(row => row.assignmentId === 'heel-raise').events.filter(event => event.title.endsWith('limit reached')).length, 1)
+  console.log('Passed desktop and mobile library, direct session setup, crossing and reboot, pause, saved limits, and observation session.')
 }
 
 async function expo() {
@@ -238,7 +375,11 @@ async function expo() {
 }
 
 try {
-  if (process.env.EXPO_QA) {
+  if (['visible-live', 'visible-isolated'].includes(process.env.EXPO_QA)) {
+    await send('Page.enable')
+    await send('Runtime.enable')
+    await visibleSetup(process.env.EXPO_QA === 'visible-live')
+  } else if (process.env.EXPO_QA) {
     await send('Page.enable')
     await send('Runtime.enable')
     await expo()

@@ -110,6 +110,16 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(restarted.get("/api/sessions?source=DEMO").json()[0]["id"], "demo")
             self.assertEqual(restarted.post("/api/sessions", json=hardware).status_code, 410)
 
+        fresh = {**hardware, "id": "second-hardware", "date": datetime.now(timezone.utc).isoformat()}
+        self.assertEqual(self.client.post("/api/sessions", json=fresh).status_code, 201)
+        all_history = {"source": "ALL", "confirmation": "CLEAR ALL"}
+        self.assertEqual(self.client.get("/api/history/preview?source=ALL").json()["sessions"], 2)
+        self.assertEqual(self.client.post(route, json=all_history).status_code, 403)
+        self.assertEqual(self.client.post(route, json=all_history, headers=admin).json()["sessions"], 2)
+        for row in (demo, fresh):
+            self.assertEqual(self.client.get("/api/sessions", params={"source": row["source"]}).json(), [])
+            self.assertEqual(self.client.post("/api/sessions", json=row).status_code, 410)
+
     def test_phone_is_opt_in_deduplicated_and_failure_keeps_telemetry_running(self):
         sender = Mock(side_effect=[True, OSError("offline")])
         with patch.dict(os.environ, {"KNEECARE_TELEGRAM_BOT_TOKEN": "mock", "KNEECARE_TELEGRAM_CHAT_ID": "mock"}):
@@ -150,6 +160,11 @@ class ApiTest(unittest.TestCase):
                 "angle": {"degrees": 30, "algorithm": "relative_sagittal_v1", "validation": "unvalidated"},
                 "calibration": {"imu": "calibrated", "fsr": "uncalibrated", "progress": 100}}
         self.assertEqual(self.client.post("/api/telemetry", json=good, headers=self.headers).status_code, 202)
+        for sequence, algorithm in enumerate(("relative_gravity_dot_v1", "relative_hinge_gyro_v1"), 30):
+            updated = {**good, **packet(sequence), "imu_thigh": imu, "imu_shin": imu,
+                       "angle": {**good["angle"], "degrees": 0, "algorithm": algorithm}}
+            self.assertEqual(self.client.post("/api/telemetry", json=updated, headers=self.headers).status_code, 202)
+            self.assertEqual(self.client.get("/api/device/status").json()["packet"]["angle"], updated["angle"])
         for bad in [
             {**good, "calibration": {"imu": "collecting", "fsr": "uncalibrated", "progress": 50}},
             {**good, "imu_thigh": {"connected": False}},

@@ -1,11 +1,12 @@
 import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router'
 import { AngleChart } from './charts'
-import { angleStatus, channelLoadIndex, hardwareAngle, regions, request, sensorKeys } from './hardware'
+import { angleStatus, channelLoadIndex, hardwareAngle, loadIndex, regions, request, sensorKeys } from './hardware'
 import type { Device } from './hardware'
 import { HardwarePressure } from './hardware-pressure'
 import { ExerciseDemo } from './exercise-demo'
-import { evaluateLimits, newAlertState, resetMargin, sessionSettings } from './expo-monitor'
+import { evaluateLimits, limitSummary, newAlertState, resetMargin, sessionSettings, validSessionLimits } from './expo-monitor'
+import { SessionLimits } from './threshold-fields'
 import type { AlertState, LimitSignal } from './expo-monitor'
 import { demoSource } from './demo'
 import { EventList, PressureBars } from './overview'
@@ -22,7 +23,8 @@ function simulatedSample(assignment: Assignment, ms: number, epoch: number): Sam
   const t = ms % (4500 + hold + assignment.rest * 1000)
   const fraction = Math.max(0, Math.min(1, (t - 1000) / 1000, (3000 + hold - t) / 1000))
   return { ...demoSource.sample(ms / 1000, epoch)!, timestamp: new Date(epoch + ms).toISOString(),
-    angle: assignment.id === 'extension' ? 75 - 65 * fraction : assignment.id === 'raise' ? 0 : start + (peak - start) * fraction }
+    angle: assignment.id === 'extension' ? 75 - 65 * fraction : assignment.id === 'raise' ? 0 :
+      assignment.id === 'curl' ? 10 + 65 * fraction : assignment.id === 'heel-raise' ? 85 : start + (peak - start) * fraction }
 }
 
 type Runtime = {
@@ -35,7 +37,7 @@ function initialRuntime(): Runtime {
 }
 
 function addEvent(run: Runtime, source: Mode, title: string, description: string, severity: EventEntry['severity'] = 'Info') {
-  if (run.events.length === 500) run.events.shift()
+  if (run.events.length === 500) run.events.splice(2, 1)
   run.events.push({ time: new Date().toISOString(), title, description, severity, source })
 }
 
@@ -52,15 +54,16 @@ function beep(context: AudioContext | null, delay = 0) {
   tone.stop(start + 0.22)
 }
 
-function limitsFor(assignment: Assignment, angle: number | null, device: Device | null): LimitSignal[] {
+function limitsFor(assignment: Assignment, input: Sample, device: Device | null, mode: Mode): LimitSignal[] {
   const { angleLimit, angleEnabled, loadLimits } = sessionSettings(assignment)
   return [
-    ...(angleEnabled ? [{ key: 'angle', label: 'Knee angle', value: angle, limit: angleLimit, margin: resetMargin.angle, unit: 'degrees' }] : []),
-    ...(device ? sensorKeys.flatMap((key, index) => {
+    ...(angleEnabled ? [{ key: 'angle', label: 'Knee angle', value: input.angle, limit: angleLimit, margin: resetMargin.angle, unit: 'degrees' }] : []),
+    ...sensorKeys.flatMap((key, index) => {
       const limit = loadLimits[key]
-      return limit == null ? [] : [{ key, label: regions[index] + ' load index', value: channelLoadIndex(device, key),
+      const value = mode === 'DEMO' ? loadIndex(input.pressure[index]?.voltage) : device ? channelLoadIndex(device, key) : null
+      return limit == null ? [] : [{ key, label: regions[index] + ' load index', value,
         limit, margin: resetMargin.load, unit: 'index units' }]
-    }) : []),
+    }),
   ]
 }
 
@@ -69,12 +72,13 @@ const initialScreen = { recordId: '', sampleCount: 0, alert: '', clock: ready, c
 
 export function LiveSession({ visible }: { visible: boolean }) {
   const workspace = useWorkspace()
-  const { mode, plan, sample, device, sessionActive, setSessionActive, saveSession, selectedId, setSelectedId, setActiveEvents, displayDevice, pending, syncFailed, retrySessions, phoneKey, expo, historyBusy, online } = workspace
+  const { mode, plan, sample, device, sessionActive, setSessionActive, saveSession, selectedId, setSelectedId, setActiveEvents, displayDevice, pending, syncFailed, retrySessions, phoneKey, expo, historyBusy, online, sessionExercise } = workspace
   const [params, setParams] = useSearchParams()
   const selection = params.get('exercise') ?? ''
   const lastIntent = useRef('')
   const phone = useRef('')
   const [watch, setWatch] = useState(false)
+  const [showLimits, setShowLimits] = useState(false)
   const [sound, setSound] = useState('Muted')
   const audio = useRef<AudioContext | null>(null)
   const muted = useRef(true)
@@ -82,7 +86,7 @@ export function LiveSession({ visible }: { visible: boolean }) {
   const [screen, setScreen] = useState(initialScreen)
   const runtime = useRef<Runtime>(initialRuntime())
   const latestHardware = useRef<Sample | null>(null)
-  const selected = plan.find(row => row.id === (visible && selection ? selection : selectedId)) ??
+  const selected = sessionExercise(visible && selection ? selection : selectedId) ??
     (!selection && mode === 'DEMO' ? plan[1] ?? plan[0] : undefined)
   const activeSelection = selected?.id
   useEffect(() => {
@@ -133,7 +137,7 @@ export function LiveSession({ visible }: { visible: boolean }) {
         if (input.angle != null) {
           run.peak = run.peak == null ? input.angle : Math.max(run.peak, input.angle)
         }
-        const signals = limitsFor(current, input.angle, deviceSample)
+        const signals = limitsFor(current, input, deviceSample, mode)
         const raised = evaluateLimits(run.limits, captured, signals)
         if (raised.length) {
           const descriptions = raised.map(signal => signal.label + ' ' + signal.value + ' reached limit ' + signal.limit + ' ' + signal.unit)
@@ -191,7 +195,7 @@ export function LiveSession({ visible }: { visible: boolean }) {
     const now = performance.now()
     const current = selected
     if (action === 'start') {
-      if (historyBusy || runtime.current.clock.phase === 'running' || runtime.current.clock.phase === 'paused' || !current || (mode === 'HARDWARE' && device.state !== 'connected')) return
+      if (historyBusy || runtime.current.clock.phase === 'running' || runtime.current.clock.phase === 'paused' || !current || !validSessionLimits(current) || (mode === 'HARDWARE' && device.state !== 'connected')) return
       const started = Date.now()
       const settings = sessionSettings(current)
       runtime.current = { ...initialRuntime(), assignment: settings, started, after: Math.max(started, Date.parse(sample?.timestamp ?? '') || 0),
@@ -248,7 +252,9 @@ export function LiveSession({ visible }: { visible: boolean }) {
 
   const { clock } = screen
   const locked = clock.phase === 'running' || clock.phase === 'paused'
-  const target = locked || clock.phase === 'completed' ? screen.assignment : selected
+  const target = locked ? screen.assignment : selected
+  const canStart = !!target && validSessionLimits(target) && !historyBusy && (mode !== 'HARDWARE' || device.state === 'connected')
+  const effective = target && sessionSettings(target)
   const angle = mode === 'HARDWARE' ? (displayDevice.state === 'connected' ? hardwareAngle(displayDevice.packet) : null) : (locked ? screen.sample?.angle : sample?.angle) ?? null
   const points = visible ? screen.trace.map(row => ({
     label: new Date(row.timestamp).toLocaleTimeString(), angle: row.angle,
@@ -258,37 +264,46 @@ export function LiveSession({ visible }: { visible: boolean }) {
 
   return <><section className="intro"><div><h1>Live Session</h1><p>{mode} · {mode === 'DEMO' ? 'Simulated exercise stream' : 'ESP32 telemetry and estimated angles'}</p></div></section>
     <div className="dashboard-grid"><section className="panel"><h2>Exercise controls</h2>
-      {plan.length > 0 && <><label htmlFor="exercise">Assigned exercise</label>
+      {target && <><label htmlFor="exercise">Selected exercise</label>
         <select id="exercise" value={locked ? target?.id : selected?.id ?? ''} disabled={locked}
           onChange={event => { setSelectedId(event.target.value); setParams({ exercise: event.target.value }, { replace: true }); setWatch(false); runtime.current = initialRuntime(); setScreen(initialScreen) }}>
           <option value="" disabled>Choose an exercise</option>
           {plan.map(item => <option value={item.id} key={item.id}>{item.name}</option>)}
+          {!plan.some(item => item.id === target.id) && <option value={target.id}>{target.name}</option>}
         </select>
         {target && <button className="secondary" onClick={() => setWatch(!watch)}>{watch ? 'Hide demo' : 'Watch demo'}</button>}</>}
       {target ? <>
         {locked && <p>{clock.phase === 'running' ? 'Recording' : 'Recording paused'} | {target.name} | {screen.sampleCount} samples</p>}
         {screen.recordId && <p>{pending.includes(screen.recordId) ? (syncFailed ? 'Save failed. Record queued locally.' : 'Waiting for backend confirmation.') : 'Saved to backend.'}
           {syncFailed && pending.includes(screen.recordId) && <button className="secondary" onClick={retrySessions}>Retry save</button>}</p>}
-        {watch && <><ExerciseDemo key={target.id} id={target.id} name={target.name} />{!locked && <button className="secondary" disabled={historyBusy || (mode === "HARDWARE" && device.state !== "connected")} onClick={() => act("start")}>Start this exercise</button>}</>}
+        {watch && <ExerciseDemo key={target.id} id={target.id} name={target.name} />}
         <p className="muted">{target.instructions}</p>
         <p>{target.min}–{target.max}° target · {target.reps} reps · {target.hold}s hold · {target.rest}s rest</p>
-        <p>Upper alert {sessionSettings(target).angleEnabled ? sessionSettings(target).angleLimit + ' degrees' : 'off'}.
-          {' '}{sensorKeys.map((key, index) => regions[index] + ': ' + (sessionSettings(target).loadLimits[key] ?? 'off')).join(' / ')} Load index units.</p>
+        <p className="limit-summary">{limitSummary(target)} <small>Foot thresholds in Load index units</small></p>
+        {!locked && <button className="secondary" aria-expanded={showLimits} onClick={() => setShowLimits(!showLimits)}>{showLimits ? 'Hide session limits' : 'Edit session limits'}</button>}
+        {!locked && showLimits && <SessionLimits key={target.id} item={target} />}
         <p role="status">{clock.outcome ?? clock.phase} · Active time {(screen.ms / 1000).toFixed(1)} s</p>
         {automaticCounting(target.id) ? <><p>Repetitions {screen.count}/{target.reps} · Remaining {Math.max(0, target.reps - screen.count)}</p>
         <p>Hold {(screen.hold / 1000).toFixed(1)} s · Rest left {(screen.rest / 1000).toFixed(1)} s</p></> : <p>Automatic counting unavailable for this movement. This session records observations only.</p>}
         {mode === 'HARDWARE' && device.state !== 'connected' && <p className="muted">Waiting for fresh telemetry.</p>}
         <div className="actions">
-          {!locked && <button className="primary" disabled={historyBusy || !plan.length || (mode === 'HARDWARE' && device.state !== 'connected')} onClick={() => act('start')}>Start {mode === 'DEMO' ? 'simulated' : 'hardware'} session</button>}
+          {!locked && <button className="primary" disabled={!canStart} onClick={() => act('start')}>Start {mode === 'DEMO' ? 'simulated' : 'hardware'} session</button>}
+          {!locked && !validSessionLimits(target) && <small role="status">Correct the session limits to start.</small>}
           {clock.phase === 'running' && <button className="primary" onClick={() => act('pause')}>Pause</button>}
           {clock.phase === 'paused' && <button className="primary" onClick={() => act('resume')}>Resume</button>}
           {locked && <><button className="secondary" onClick={() => act('end')}>End session</button><button className="secondary" onClick={() => act('cancel')}>Cancel session</button></>}
           {clock.phase === 'completed' && <Link className="text-link" to="/progress">View session records</Link>}
-        </div></> : <p>{selection ? "Assign this exercise in the plan before starting." : plan.length ? 'Choose an exercise to start.' : 'No exercises assigned for ' + mode + '.'} <Link className="text-link" to="/plan">Open rehabilitation plan</Link></p>}
+        </div></> : <p>Choose an exercise to start. <Link className="text-link" to="/exercises">Open Exercise Library</Link></p>}
+        <div className="actions"><button className="secondary" onClick={() => void enableSound()}>Enable sound / Test beep</button>
+        <button className="secondary" onClick={() => { muted.current = true; setSound('Muted') }}>Mute</button><span role="status">{sound}</span></div>
     </section><section className="panel"><h2>Estimated knee angle</h2>
       <p className="muted">{angle == null ? feedback : angle.toFixed(1) + '° · ' + feedback} · Unvalidated</p>
-      {points.some(point => point.angle != null) && <AngleChart points={points} guides={target ? [target.min, target.max, sessionSettings(target).angleLimit] : []} unit="Estimated knee angle" timeLabel="Sample time" />}</section>
-    <section className="panel"><h2>Plantar loading · {mode}</h2>{mode === 'HARDWARE' ? <HardwarePressure device={displayDevice} markers={target ? sessionSettings(target).loadLimits : {}} /> : <PressureBars readings={screen.sample?.pressure ?? []} />}</section>
+      {points.some(point => point.angle != null) && <AngleChart points={points} guides={effective ? [effective.min, effective.max, ...(effective.angleEnabled ? [effective.angleLimit] : [])] : []} unit="Estimated knee angle" timeLabel="Sample time" />}</section>
+    <section className="panel"><h2>Plantar loading · {mode}</h2>{mode === 'HARDWARE' ? <HardwarePressure device={displayDevice} markers={effective?.loadLimits ?? {}} /> : <>
+      <PressureBars readings={screen.sample?.pressure ?? []} />
+      {screen.sample && <p className="limit-summary">Simulated Load index · {screen.sample.pressure.map(row =>
+        row.region + ' ' + (loadIndex(row.voltage)?.toLocaleString() ?? 'unavailable')).join(' · ')}</p>}
+    </>}</section>
     <section className="panel"><h2>Session Monitor</h2>
       <p>{target?.name ?? 'No exercise selected'} | {mode === 'DEMO' ? 'Simulated data' : device.state === 'connected' ? 'Fresh telemetry' : 'Waiting for fresh telemetry'}.
         {' '}{mode === 'HARDWARE' && angle == null ? angleStatus(device) : ''}</p>
@@ -296,8 +311,6 @@ export function LiveSession({ visible }: { visible: boolean }) {
       {mode === 'HARDWARE' && <p>FSR baseline: {sensorKeys.map((key, index) => regions[index] + ' ' +
         (device.state === 'connected' ? device.packet?.fsr[key]?.calibration ?? 'unavailable' : 'unavailable')).join(' / ')}</p>}
       <p>Offline rules run while this dashboard is open. Rearm below the reset boundary. The margin is 3 degrees for angle and 1,000 index units for load, capped at half the limit.</p>
-      <div className="actions"><button className="secondary" onClick={() => void enableSound()}>Enable sound / Test beep</button>
-      <button className="secondary" onClick={() => { muted.current = true; setSound('Muted') }}>Mute</button><span>{sound}</span></div>
       {screen.alert && <p className="notice" role="alert">{screen.alert}</p>}<EventList events={[...screen.events].reverse()} /></section></div></>
 }
 
