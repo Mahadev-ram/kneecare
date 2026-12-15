@@ -77,36 +77,6 @@ struct Window {
   bool stable(float width) const { return count && high-low <= width; }
   float mean() const { return sum / count; }
 };
-
-// Signed axis uses ±1 for X, ±2 for Y, ±3 for Z.
-inline float hingeRate(const ImuSample& sample, int axis) {
-  return sample.ok ? (axis < 0 ? -1.0f : 1.0f) * sample.g[std::abs(axis) - 1] : NAN;
-}
-
-struct RelativeHinge {
-  bool referenced = false;
-  float upperBias = 0, lowerBias = 0, angle = 0, previousRate = 0;
-  uint32_t previousMs = 0;
-
-  void zero(float upper, float lower, uint32_t now) {
-    *this = {true, upper, lower, 0, 0, now};
-  }
-  float update(float upper, float lower, uint32_t now) {
-    if (!referenced) return NAN;
-    const uint32_t dt = now - previousMs;
-    if (!std::isfinite(upper) || !std::isfinite(lower) || dt > 150) {
-      referenced = false;
-      return NAN;
-    }
-    if (dt) {
-      const float rate = (lower - lowerBias) - (upper - upperBias);
-      angle += (rate + previousRate) * (0.0005f * dt);
-      previousRate = rate;
-      previousMs = now;
-    }
-    return std::fmax(0, std::fmin(180, angle));
-  }
-};
 inline float adjustedVoltage(float filtered, float baseline, int polarity) {
   return std::fmax(0, polarity * (filtered - baseline));
 }

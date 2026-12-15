@@ -164,37 +164,3 @@ button:disabled { cursor: default; opacity: .55; }
 .calibration-guide svg { display: block; width: 100%; max-width: 780px; background: #101d32; border-radius: .6rem; }
 .calibration-guide ol { padding-left: 1.4rem; }
 .calibration-guide li { margin-block: .5rem; }
-
-.exercise-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,17rem),1fr)); gap:16px; }
-.exercise-card { display:flex; flex-direction:column; gap:.65rem; min-width:0; }
-.exercise-card h2, .exercise-card p { margin:0; }
-.exercise-card .badge { align-self:flex-start; }
-.exercise-card .actions { margin-top:auto; }
-.exercise-thumbnail { margin:0; }
-.exercise-thumbnail svg, .exercise-demo svg { width:100%; max-width:none; display:block; background:linear-gradient(150deg,#172941,#101d31); border:1px solid var(--color-line); border-radius:10px; }
-.exercise-thumbnail svg { max-height:155px; }
-.movement-floor, .movement-support, .movement-body, .movement-leg, .movement-highlight { fill:none; stroke-linecap:round; stroke-linejoin:round; }
-.movement-floor { stroke:#48617a; stroke-width:1.5; }
-.movement-support { stroke:#607f9c; stroke-width:5; }
-.movement-body { stroke:#a3b7cb; stroke-width:8; }
-.movement-head { fill:#a3b7cb; }
-.movement-leg { stroke:#58d9c5; stroke-width:9; }
-.movement-highlight { stroke:#adfff3; stroke-width:2; }
-.movement-joint { fill:#132138; stroke:#c0fff5; stroke-width:1.5; }
-.exercise-detail { display:grid; grid-template-columns:minmax(0, .9fr) minmax(0, 1.1fr); align-items:start; gap:16px; }
-.library-back { margin-bottom:1rem; }
-.movement-steps { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.4rem; margin:.75rem 0; }
-.movement-steps button { padding:.5rem .25rem; white-space:normal; }
-.movement-steps button[aria-pressed=true] { border-color:#58d9c5; background:#19394a; }
-.motion-speed, .limit-field label:has(input[type=checkbox]) { display:flex; flex-direction:row; align-items:center; gap:.55rem; }
-.motion-speed input, .limit-field input[type=checkbox] { width:1.05rem; height:1.05rem; flex-shrink:0; }
-.limit-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.65rem; margin:.65rem 0; }
-.limit-field { min-width:0; border:1px solid var(--color-line); padding:.65rem; border-radius:9px; }
-.limit-wide { grid-column:1/-1; margin:0; }
-.limit-summary { border-left:3px solid #58d9c5; border-radius:4px; padding:.65rem .8rem; background:#12273b; overflow-wrap:anywhere; }
-.limit-summary small { display:block; }
-.action-link { display:inline-flex; align-items:center; justify-content:center; text-decoration:none; }
-.exercise-card .action-link, .movement-steps button { min-height:44px; }
-.session-limits { scroll-margin-top:70px; }
-@media(max-width:850px) { .exercise-detail { grid-template-columns:minmax(0,1fr); } }
-@media(max-width:420px) { .limit-grid { grid-template-columns:minmax(0,1fr); } }

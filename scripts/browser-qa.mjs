@@ -4,16 +4,11 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 const [cdp, base, downloadPath, api = base] = process.argv.slice(2)
 const tabs = await (await fetch(cdp + '/json/list')).json()
-const tab = tabs.find(tab => tab.type === 'page' && tab.url === base) ?? tabs.find(tab => tab.type === 'page')
-const socket = new WebSocket(tab.webSocketDebuggerUrl)
+const socket = new WebSocket(tabs.find(tab => tab.type === 'page').webSocketDebuggerUrl)
 await new Promise((resolve, reject) => { socket.addEventListener('open', resolve); socket.addEventListener('error', reject) })
 let id = 0
 const calls = new Map()
 const failures = []
-socket.addEventListener('close', event => {
-  for (const { reject } of calls.values()) reject(Error('Browser debugger closed: ' + event.code + ' ' + event.reason))
-  calls.clear()
-})
 socket.addEventListener('message', ({ data }) => {
   const message = JSON.parse(data)
   if (message.id) {
@@ -73,155 +68,18 @@ const pages = [
 ]
 async function nav(path, mobile) {
   if (mobile) {
-    await js('if (!document.querySelector(".sidebar").classList.contains("open")) document.querySelector(".mobile-toggle").click()')
+    await click('document.querySelector(".mobile-toggle")')
     await until('document.querySelector(".sidebar").getBoundingClientRect().left >= -0.1')
   }
-  const item = 'document.querySelector(' + quoted('nav a[href="' + path + '"]') + ')'
-  if (mobile) await js(item + '.click()')
-  else await click(item)
+  await click('document.querySelector(' + quoted('nav a[href="' + path + '"]') + ')')
   await until('location.pathname === ' + quoted(path))
   await until(heading(pages.find(row => row[0] === path)[1]))
-  if (mobile) await until('getComputedStyle(document.querySelector(".sidebar")).visibility === "hidden"')
 }
 
 async function screenshot(name) {
   await mkdir('expo-captures', { recursive: true })
   const { data } = await send('Page.captureScreenshot', { format: 'png' })
   await writeFile('expo-captures/' + name + '.png', Buffer.from(data, 'base64'))
-}
-
-async function visibleSetup(readOnly) {
-  await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }] })
-  const size = (width, height = 900) => send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
-  const open = async path => {
-    await send('Page.navigate', { url: new URL(path, base).href })
-    await until('location.pathname === ' + quoted(new URL(path, base).pathname))
-  }
-  const labelInput = label => 'Array.from(document.querySelectorAll("main label")).find(node => node.offsetParent && node.textContent.trim() === ' + quoted(label) + ')?.querySelector("input")'
-  const link = title => 'Array.from(document.querySelectorAll("main a")).find(node => node.offsetParent && node.textContent === ' + quoted(title) + ')'
-  for (const width of [1440, 768, 390, 360]) {
-    await size(width, 900)
-    await open('/exercises')
-    await until('document.querySelectorAll(".exercise-card").length === 6')
-    assert.equal(await js('new Set(Array.from(document.querySelectorAll(".exercise-thumbnail polyline"), p => p.getAttribute("points"))).size'), 6)
-    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
-    if (readOnly && [1440,390].includes(width)) await screenshot('library-after-' + width)
-    await click(link('View demo'))
-    await until(contains('Session limits'))
-    await js('window.scrollTo(0, 0)')
-    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
-    if (readOnly && [1440,390].includes(width)) await screenshot('exercise-limits-after-' + width)
-    await click(button('Play demonstration'))
-    await until('document.querySelector(".exercise-demo figcaption strong")?.textContent === "Movement phase"')
-    await sleep(200)
-    await click(button('Pause demonstration'))
-    await click(button('Replay'))
-    await until(contains('Return phase'), 5500)
-    await click(link('Use for this session'))
-    await until(heading('Live Session'))
-    await click(button('Edit session limits'))
-    await until(contains('Session limits'))
-    assert.ok(await js('document.documentElement.scrollWidth <= innerWidth'))
-    if (readOnly && [1440,390].includes(width)) await screenshot('session-setup-after-' + width)
-  }
-  if (readOnly) return
-  await size(390)
-  await open('/device')
-  await set('Array.from(document.querySelectorAll("main select")).find(node => Array.from(node.options).some(option => option.value === "HARDWARE"))', 'HARDWARE')
-  await until('JSON.parse(localStorage.getItem("kneecare-mode")) === "HARDWARE"')
-  await size(1440)
-  await nav('/plan', false)
-  await until(contains('Local hardware plan'))
-  await click(button('Edit plan'))
-  await click(button('Use engineering bench preset'))
-  await set(labelInput('Heel (Load index units)'), '7400')
-  await set(labelInput('Administrator token'), 'wrong-test-token')
-  await click(button('Save plan'))
-  await until(contains('Authorization failed'))
-  assert.equal(await js(labelInput('Heel (Load index units)') + '.value'), '7400')
-  await click(button('Cancel editing'))
-  await nav('/device', false)
-  await set(labelInput('Administrator token'), 'expo-qa')
-  await click(button('Enable phone alerts'))
-  await until(contains('Enabled in this browser.'))
-  await size(390)
-  await nav('/exercises', true)
-  await click('document.querySelector(\'a[href="/exercises?exercise=slide"]\')')
-  await until(contains('Session limits'))
-  for (const [name, label, value] of [
-    ['upper angle', 'Upper angle alert (degrees)', '45'],
-    ['Heel', 'Heel (Load index units)', '8000'],
-    ['Medial forefoot', 'Medial forefoot (Load index units)', '10000'],
-    ['Lateral forefoot', 'Lateral forefoot (Load index units)', '12000'],
-  ]) {
-    await click(labelInput('Enable ' + name + ' alert'))
-    await set(labelInput(label), value)
-  }
-  const imu = { connected: true, accel_m_s2: {x:0,y:0,z:9.81}, gyro_deg_s: {x:0,y:0,z:0} }
-  let sequence = 0, boot = String(Date.now())
-  async function post(index, angle = null, zero = angle == null ? 'failed' : 'calibrated') {
-    const sensor = value => ({ status:'ok',raw:500,voltage_v:3.2,calibration:'calibrated',baseline_v:0,adjusted_v:value * 4.096 / 32767 })
-    const data = { device_id:'expo-visible', boot_id:boot, firmware_version:'qa', sequence:sequence++, timestamp:new Date().toISOString(), source:'HARDWARE',
-      imu_thigh:imu, imu_shin:imu, angle:angle == null ? null : { degrees:angle,algorithm:'relative_gravity_dot_v1',validation:'unvalidated' },
-      calibration:{ imu:zero,fsr:'calibrated',progress:100 }, fsr:{ heel:sensor(index), toe:sensor(21000),
-        medial_forefoot:{status:'ok',raw:500,voltage_v:1,calibration:'uncalibrated'}, lateral_forefoot:{status:'invalid',error:'rail_or_range'} } }
-    const response = await fetch(api + 'api/telemetry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
-    assert.equal(response.status,202,await response.text())
-    await sleep(700)
-  }
-  await post(7999, 0)
-  await click(link('Use for this session'))
-  await until(contains('0.0°'))
-  await click(button('Enable sound / Test beep'))
-  await until(contains('Sound enabled'))
-  await click(button('Start hardware session'))
-  await until(contains('Recording | Supine heel slide'))
-  const crossings = () => js('Array.from(document.querySelectorAll(".event-list strong")).filter(node => node.offsetParent && node.textContent === "Heel load index limit reached").length')
-  await post(7999)
-  await until(contains('Straight-leg zero calibration failed'))
-  assert.equal(await crossings(),0)
-  await post(8000)
-  await sleep(300)
-  assert.equal((await (await fetch(api + 'api/expo')).json()).last, 'provider request failed')
-  await post(9100)
-  assert.equal(await crossings(),1)
-  boot += '-reboot'; sequence = 0
-  await post(9500)
-  assert.equal(await crossings(),1)
-  await post(6900)
-  await post(8000)
-  assert.equal(await crossings(),2)
-  await click(button('Pause'))
-  await post(6500)
-  await click(button('Resume'))
-  await post(9000)
-  assert.equal(await crossings(),2)
-  await until(contains('Waiting for fresh telemetry.'), 8000)
-  await click(button('End session'))
-  await until(contains('Saved to backend.'))
-  const phone = await (await fetch(api + 'api/expo')).json()
-  assert.equal(phone.last, 'cooldown') // The second crossing is inside the test cooldown.
-  await nav('/exercises', true)
-  await click('document.querySelector(\'a[href="/exercises?exercise=heel-raise"]\')')
-  await click(labelInput('Enable Heel alert'))
-  await set(labelInput('Heel (Load index units)'), '12000')
-  await post(8000)
-  await click(link('Use for this session'))
-  await click(button('Start hardware session'))
-  await until(contains('observations only'))
-  await post(12000)
-  assert.equal(await crossings(),1)
-  await click(button('End session'))
-  await until(contains('Saved to backend.'))
-  await nav('/progress', true)
-  await send('Page.reload')
-  await until(heading('Progress & Reports'))
-  await click('Array.from(document.querySelectorAll("main .data-row")).find(row => row.innerText.includes("Supine heel slide")).querySelector("button")')
-  await until(contains('Upper alert 45 degrees') + ' && ' + contains('Load limits Heel 8000, Medial forefoot 10000, Lateral forefoot 12000, Toe off'))
-  const rows = await (await fetch(api + 'api/sessions?source=HARDWARE')).json()
-  assert.equal(rows.find(row => row.assignmentId === 'slide').events.filter(event => event.title.endsWith('limit reached')).length, 2)
-  assert.equal(rows.find(row => row.assignmentId === 'heel-raise').events.filter(event => event.title.endsWith('limit reached')).length, 1)
-  console.log('Passed desktop and mobile library, direct session setup, crossing and reboot, pause, saved limits, and observation session.')
 }
 
 async function expo() {
@@ -264,10 +122,8 @@ async function expo() {
   await click(button('Use engineering bench preset'))
   await set('document.querySelector("main select")', 'extension')
   await click(button('Use engineering bench preset'))
-  await set('document.querySelectorAll("fieldset")[1].querySelector("input[placeholder]")', '60')
-  const heel = index => 'Array.from(document.querySelectorAll("fieldset")[' + index + '].querySelectorAll("label")).find(label => label.textContent.startsWith("Heel (")).querySelector("input")'
-  await set(heel(0), '8000')
-  await set(heel(1), '12000')
+  await set('document.querySelectorAll("fieldset")[1].querySelectorAll("input")[5]', '60')
+  await set('document.querySelectorAll("fieldset")[1].querySelectorAll("input")[6]', '27000')
   await set('document.querySelector("main input[type=password]")', 'wrong-test-token')
   await click(button('Save plan'))
   await until(contains('Authorization failed'))
@@ -305,21 +161,17 @@ async function expo() {
   const alertCount = () => js('Array.from(document.querySelectorAll(".event-list strong")).filter(node => node.textContent === "Heel load index limit reached").length')
   await post(0, 0)
   await until(contains('0.0'))
-  await nav('/plan', false)
-  await click('document.querySelector(\'main a[href*="start=1"][href*="exercise=slide"]\')')
-  await until('Boolean(' + button('End session') + ')')
-  await post(8000)
-  await until(contains('Heel load index 8000 reached limit 8000'))
-  await post(8700)
+  await click(button('Start hardware session'))
+  await post(25000)
+  await until(contains('Heel load index 25000 reached limit 25000'))
+  await post(26000)
   assert.equal(await alertCount(), 1)
-  await post(6500)
-  await post(8000)
+  await post(23000)
+  await post(25000)
   assert.equal(await alertCount(), 2)
   assert.equal(await js('window.tones'), 3)
   await click(button('Mute'))
   await screenshot('expo-test-alert')
-  await nav('/progress', false)
-  assert.ok(await js(button('Preview history removal') + '.disabled'))
   await nav('/events', false)
   await until(contains('Heel load index limit reached'))
   await nav('/session', false)
@@ -338,48 +190,32 @@ async function expo() {
   await nav('/progress', false)
   await click(button('View details'))
   await until(contains('Session thresholds') + ' && ' + contains('Heel load index limit reached'))
-  await post(0, 0)
-  await nav('/exercises', false)
-  await click('document.querySelector(\'main a[href*="start=1"][href*="exercise=extension"]\')')
-  await until('Boolean(' + button('End session') + ')')
+  await nav('/session', false)
+  await set('document.querySelector("#exercise")', 'extension')
+  await until(contains('Upper alert 60 degrees | Load limit 27000'))
   await until(contains('records observations only'))
-  await post(8000)
+  await post(0, 0)
+  await click(button('Start hardware session'))
+  await post(25000)
   assert.equal(await alertCount(), 0)
-  await post(12000)
+  await post(27000)
   assert.equal(await alertCount(), 1)
   await click(button('End session'))
   await until(contains('Saved to backend.'))
   const rows = await (await fetch(api + 'api/sessions?source=HARDWARE')).json()
-  for (const [exercise, angleLimit, loadLimit, count] of [['slide',45,8000,2], ['extension',60,12000,1]]) {
+  for (const [exercise, angleLimit, loadLimit, count] of [['slide',45,25000,2], ['extension',60,27000,1]]) {
     const row = rows.find(row => row.assignmentId === exercise)
     assert.ok(row)
     assert.ok(row.events.some(event => event.title === 'Session thresholds' &&
-      event.description.includes('Upper alert ' + angleLimit) && event.description.includes('Load limits Heel ' + loadLimit)))
+      event.description.includes('Upper alert ' + angleLimit) && event.description.includes('Load limit ' + loadLimit)))
     assert.equal(row.events.filter(event => event.title === 'Heel load index limit reached').length, count)
   }
-  await nav('/progress', false)
-  await click(button('Preview history removal'))
-  await until(contains('HARDWARE: 2 saved sessions'))
-  await click(button('Cancel'))
-  assert.equal((await (await fetch(api + 'api/sessions?source=HARDWARE')).json()).length, 2)
-  await click(button('Preview history removal'))
-  const reset = 'Array.from(document.querySelectorAll("main section")).find(section => section.querySelector("h2")?.textContent === "Clear recorded history")'
-  await set(reset + '.querySelector("input:not([type=password])")', 'CLEAR HARDWARE')
-  await set(reset + '.querySelector("input[type=password]")', 'expo-qa')
-  await click(button('Clear HARDWARE history'))
-  await until(contains('HARDWARE recorded history cleared.'))
-  await send('Page.reload')
-  await until(heading('Progress & Reports') + ' && ' + contains('Complete your first session'))
   assert.deepEqual(failures, [])
   console.log('Expo workflow passed: presets, demo pause, audio invocation, limits, stale, pause, independent FSR, and observation-only session')
 }
 
 try {
-  if (['visible-live', 'visible-isolated'].includes(process.env.EXPO_QA)) {
-    await send('Page.enable')
-    await send('Runtime.enable')
-    await visibleSetup(process.env.EXPO_QA === 'visible-live')
-  } else if (process.env.EXPO_QA) {
+  if (process.env.EXPO_QA) {
     await send('Page.enable')
     await send('Runtime.enable')
     await expo()

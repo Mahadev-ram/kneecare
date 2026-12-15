@@ -1,7 +1,5 @@
-import os
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -88,57 +86,6 @@ class ApiTest(unittest.TestCase):
 
 
 
-    def test_scoped_history_clear_survives_restart_and_rejects_replay(self):
-        now = datetime.now(timezone.utc).isoformat()
-        demo = {"id": "demo", "assignmentId": "slide", "date": now, "exercise": "Heel slide",
-                "completed": 0, "prescribed": 1, "peak": 42, "source": "DEMO", "duration": 5,
-                "outcome": "ended early", "measurements": [], "events": []}
-        hardware = {**demo, "id": "hardware", "source": "HARDWARE"}
-        for row in (demo, hardware):
-            self.assertEqual(self.client.post("/api/sessions", json=row).status_code, 201)
-        clear = {"source": "HARDWARE", "confirmation": "CLEAR HARDWARE"}
-        route = "/api/history/clear"
-        self.assertEqual(self.client.get("/api/history/preview?source=HARDWARE").json()["rom"], 1)
-        self.assertEqual(self.client.post(route, json=clear).status_code, 403)
-        admin = {"X-KneeCare-Plan-Token": "editor"}
-        self.assertEqual(self.client.post(route, json={**clear, "confirmation": ""}, headers=admin).status_code, 422)
-        result = self.client.post(route, json=clear, headers=admin)
-        self.assertEqual(result.status_code, 200)
-        self.assertEqual(result.json()["sessions"], 1)
-        with TestClient(create_app(self.path)) as restarted:
-            self.assertEqual(restarted.get("/api/sessions?source=HARDWARE").json(), [])
-            self.assertEqual(restarted.get("/api/sessions?source=DEMO").json()[0]["id"], "demo")
-            self.assertEqual(restarted.post("/api/sessions", json=hardware).status_code, 410)
-
-        fresh = {**hardware, "id": "second-hardware", "date": datetime.now(timezone.utc).isoformat()}
-        self.assertEqual(self.client.post("/api/sessions", json=fresh).status_code, 201)
-        all_history = {"source": "ALL", "confirmation": "CLEAR ALL"}
-        self.assertEqual(self.client.get("/api/history/preview?source=ALL").json()["sessions"], 2)
-        self.assertEqual(self.client.post(route, json=all_history).status_code, 403)
-        self.assertEqual(self.client.post(route, json=all_history, headers=admin).json()["sessions"], 2)
-        for row in (demo, fresh):
-            self.assertEqual(self.client.get("/api/sessions", params={"source": row["source"]}).json(), [])
-            self.assertEqual(self.client.post("/api/sessions", json=row).status_code, 410)
-
-    def test_phone_is_opt_in_deduplicated_and_failure_keeps_telemetry_running(self):
-        sender = Mock(side_effect=[True, OSError("offline")])
-        with patch.dict(os.environ, {"KNEECARE_TELEGRAM_BOT_TOKEN": "mock", "KNEECARE_TELEGRAM_CHAT_ID": "mock"}):
-            app = create_app(self.path, plan_token="editor", telemetry_token="qa", send_phone=sender)
-        with TestClient(app) as client:
-            route = "/api/phone/crossing"
-            event = {"session": "run", "boot": "boot", "sequence": 1, "channel": "heel", "value": 8000, "limit": 8000}
-            admin = {"X-KneeCare-Plan-Token": "editor"}
-            self.assertEqual(client.post(route, json=event).json()["state"], "disabled")
-            self.assertEqual(client.put("/api/phone/settings", json={"enabled": True, "cooldown": 0}).status_code, 403)
-            key = client.put("/api/phone/settings", json={"enabled": True, "cooldown": 0}, headers=admin).json()["key"]
-            self.assertEqual(client.post("/api/phone/test", json={}, headers=admin).status_code, 200)
-            capability = {"X-KneeCare-Phone-Key": key}
-            self.assertEqual(client.post(route, json=event, headers=capability).status_code, 200)
-            self.assertEqual(client.post(route, json=event, headers=capability).json()["state"], "duplicate")
-            self.assertEqual(sender.call_count, 2)
-            self.assertEqual(client.get("/api/expo").json()["last"], "provider request failed")
-            self.assertEqual(client.post("/api/telemetry", json=packet(), headers=self.headers).status_code, 202)
-
     def test_restart_requires_fresh_telemetry_and_ignores_test_packets(self):
         self.assertEqual(self.client.post("/api/telemetry", json=packet(), headers=self.headers).status_code, 202)
         with TestClient(create_app(self.path)) as restarted:
@@ -160,11 +107,6 @@ class ApiTest(unittest.TestCase):
                 "angle": {"degrees": 30, "algorithm": "relative_sagittal_v1", "validation": "unvalidated"},
                 "calibration": {"imu": "calibrated", "fsr": "uncalibrated", "progress": 100}}
         self.assertEqual(self.client.post("/api/telemetry", json=good, headers=self.headers).status_code, 202)
-        for sequence, algorithm in enumerate(("relative_gravity_dot_v1", "relative_hinge_gyro_v1"), 30):
-            updated = {**good, **packet(sequence), "imu_thigh": imu, "imu_shin": imu,
-                       "angle": {**good["angle"], "degrees": 0, "algorithm": algorithm}}
-            self.assertEqual(self.client.post("/api/telemetry", json=updated, headers=self.headers).status_code, 202)
-            self.assertEqual(self.client.get("/api/device/status").json()["packet"]["angle"], updated["angle"])
         for bad in [
             {**good, "calibration": {"imu": "collecting", "fsr": "uncalibrated", "progress": 50}},
             {**good, "imu_thigh": {"connected": False}},

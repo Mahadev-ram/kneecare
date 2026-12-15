@@ -75,8 +75,6 @@ export function angleStatus(device: Device) {
     return status === 'Connected' ? [] : [(key === 'imu_thigh' ? 'Thigh: ' : 'Shin: ') + status]
   })
   if (faults.length) return faults.join(' / ')
-  if (device.packet.diagnostic?.startsWith('Hinge reference lost.')) return device.packet.diagnostic
-  if (device.packet.calibration?.imu === 'failed') return 'Straight-leg zero calibration failed. Hold both sensors still with the leg straight, then send z.'
   if (device.packet.calibration?.imu !== 'calibrated') return 'Waiting for straight-leg zero calibration (send z)'
   return 'Invalid or unavailable angle sample'
 }
