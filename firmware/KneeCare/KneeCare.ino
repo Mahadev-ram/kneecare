@@ -16,6 +16,23 @@
 #include "config.example.h"
 #endif
 
+#ifndef KNEECARE_HINGE_GYRO
+#define KNEECARE_HINGE_GYRO 1
+#endif
+#ifndef KNEECARE_UPPER_AXIS
+#define KNEECARE_UPPER_AXIS 3
+#endif
+#ifndef KNEECARE_LOWER_AXIS
+#define KNEECARE_LOWER_AXIS 3
+#endif
+static constexpr int hingeAxes[] = {KNEECARE_UPPER_AXIS, KNEECARE_LOWER_AXIS};
+static_assert(hingeAxes[0] >= -3 && hingeAxes[0] <= 3 && hingeAxes[0] != 0 &&
+              hingeAxes[1] >= -3 && hingeAxes[1] <= 3 && hingeAxes[1] != 0, "Use a signed axis from +/-1 to +/-3");
+RelativeHinge hinge;
+bool showHingeRates = false;
+bool hingeReferenceLost = false;
+Window hingeWindows[8]; // Two projected gyro rates and six acceleration components.
+
 #ifndef KNEECARE_ALLOW_BENCH_IMU_75
 #define KNEECARE_ALLOW_BENCH_IMU_75 0
 #endif
@@ -29,7 +46,12 @@ static_assert(cfg::loadingPolarity == 1 || cfg::loadingPolarity == -1, "Loading 
 static_assert(cfg::targetMin >= 0 && cfg::targetMin < cfg::targetMax && cfg::targetMax <= 180, "Invalid exercise target");
 static_assert(cfg::alertMax > 0 && cfg::alertMax <= 180, "Invalid alert angle");
 
-struct Snapshot { Packet packet; unsigned long captured; };
+struct Snapshot {
+  Packet packet;
+  unsigned long captured;
+  bool traceAngle;
+  float rawAngle, reference;
+};
 QueueHandle_t snapshots;
 bool imuReady[2] = {};
 int imuIdentity[2] = {-1, -1};
@@ -120,7 +142,7 @@ ImuSample imuRead(int i) {
     sample.error = "invalid_motion_frame";
     return sample;
   }
-  if (!gravityValid(sample)) sample.error = "acceleration_outside_estimator_window";
+  if (!KNEECARE_HINGE_GYRO && !gravityValid(sample)) sample.error = "acceleration_outside_estimator_window";
   return sample;
 }
 
@@ -199,7 +221,18 @@ void calibrate(const Packet& packet, unsigned long now) {
   if (job == Job::idle) return;
   const bool imuJob = job == Job::imu;
   if (imuJob) {
-    if (stationary(packet.imu[0]) && stationary(packet.imu[1])) {
+    const bool still = stationary(packet.imu[0]) && stationary(packet.imu[1]);
+    if (KNEECARE_HINGE_GYRO) {
+      if (!still) {
+        for (auto& window : hingeWindows) window = Window{};
+      } else {
+        for (int i = 0; i < 2; ++i) {
+          hingeWindows[i].add(hingeRate(packet.imu[i], hingeAxes[i]));
+          for (int axis = 0; axis < 3; ++axis)
+            hingeWindows[2 + 3 * i + axis].add(packet.imu[i].a[axis]);
+        }
+      }
+    } else if (still) {
       const float value = gravitySeparation(packet.imu[0], packet.imu[1]);
       if (std::isfinite(value)) windows[0].add(value);
     }
@@ -208,13 +241,26 @@ void calibrate(const Packet& packet, unsigned long now) {
       if (windows[i].count < samplesNeeded && std::isfinite(packet.fsr[i].voltage))
         windows[i].add(packet.fsr[i].voltage);
   }
-  unsigned collected = windows[0].count;
+  unsigned collected = imuJob && KNEECARE_HINGE_GYRO ? hingeWindows[0].count : windows[0].count;
   if (!imuJob)
     for (int i = 1; i < 4; ++i) collected = std::min(collected, windows[i].count);
   const int percentage = int(collected * 100 / samplesNeeded);
   if (percentage / 25 != progress / 25) Serial.printf("Calibration %d%%\n", percentage);
   progress = percentage;
   if (collected < samplesNeeded && now - calibrationStarted < 8000) return;
+  if (imuJob && KNEECARE_HINGE_GYRO) {
+    bool accepted = collected >= samplesNeeded;
+    for (int i = 0; i < 8; ++i) accepted &= hingeWindows[i].stable(i < 2 ? 1.5f : 0.5f);
+    if (accepted) {
+      hinge.zero(hingeWindows[0].mean(), hingeWindows[1].mean(), now);
+      Serial.printf("IMU hinge zero complete: 0 deg; gyro biases %.3f, %.3f deg/s\n", hinge.upperBias, hinge.lowerBias);
+    } else {
+      Serial.printf("IMU hinge zero failed: %u/%d consecutive stationary samples or unstable window; retry z\n", collected, samplesNeeded);
+    }
+    imuCal = accepted ? "calibrated" : "failed";
+    job = Job::idle;
+    return;
+  }
   bool accepted = windows[0].count >= samplesNeeded;
   if (imuJob) {
     accepted &= windows[0].stable(2.5f);
@@ -309,6 +355,11 @@ void sampleImuDiagnostic(unsigned long now) {
 void dispatchSerialCommands(unsigned long now) {
   while (Serial.available()) {
     const int command = Serial.read();
+    if (command == 'h') {
+      showHingeRates = !showHingeRates;
+      Serial.printf("Signed gyro diagnostic %s: 0x68 axis %+d, 0x69 axis %+d\n", showHingeRates ? "on" : "off", hingeAxes[0], hingeAxes[1]);
+      continue;
+    }
     if (command == 't' || command == 's') {
       startImuDiagnostic(imuAddress[command == 's'], now);
       continue;
@@ -323,6 +374,9 @@ void dispatchSerialCommands(unsigned long now) {
     for (auto& window : windows) window = Window{};
     if (job == Job::imu) {
       zero = filteredAngle = NAN;
+      hinge = RelativeHinge{};
+      hingeReferenceLost = false;
+      for (auto& window : hingeWindows) window = Window{};
       imuCal = "collecting";
       Serial.println("Collecting: keep mounted thigh and shin sensors straight and still");
     } else {
@@ -399,6 +453,11 @@ void networkTask(void*) {
         const int code = http.POST(String(payload.c_str()));
         if (code == 202) {
           Serial.printf("Telemetry accepted HTTP 202, sequence %lu\n", sequence - 1);
+          if (sample.traceAngle) {
+            Serial.printf("Angle trace boot=%s seq=%lu algorithm=%s raw=%.2f zero=%.2f final=%.2f cal=%s\n",
+                          boot, sequence - 1, sample.packet.angleAlgorithm, sample.rawAngle,
+                          sample.reference, sample.packet.angle, sample.packet.imuCal);
+          }
           delayMs = 500;
         } else if (code < 0) {
           Serial.printf("HTTP transport %d: %s\n", code, HTTPClient::errorToString(code).c_str());
@@ -436,7 +495,8 @@ void logSensors(const Packet& packet) {
 void setup() {
   Serial.setTxBufferSize(1024);
   Serial.begin(115200);
-  Serial.printf("KneeCare %s | t: thigh, s: shin, z: IMU zero, f: FSR baseline\n", firmwareVersion);
+  Serial.printf("KneeCare %s | %s | t: thigh, s: shin, h: signed gyro, z: IMU zero, f: FSR baseline\n",
+                firmwareVersion, KNEECARE_HINGE_GYRO ? "relative hinge gyro" : "legacy gravity");
   Serial.printf("z: straight-leg zero; f: unloaded FSR baseline. Provisional range %.1f-%.1f deg\n", cfg::targetMin, cfg::targetMax);
   pinMode(motorPin, OUTPUT);
   digitalWrite(motorPin, LOW);
@@ -475,15 +535,34 @@ void loop() {
   }
   for (int i = 0; i < 4; ++i) packet.fsr[i] = fsrRead(i, elapsedMs);
   calibrate(packet, now);
+  const float upperRate = hingeRate(packet.imu[0], hingeAxes[0]);
+  const float lowerRate = hingeRate(packet.imu[1], hingeAxes[1]);
+  float angle;
+  float rawAngle = NAN;
+  if (KNEECARE_HINGE_GYRO) {
+    packet.angleAlgorithm = "relative_hinge_gyro_v1";
+    const bool hadReference = hinge.referenced;
+    angle = hinge.update(std::fabs(upperRate) < 249.5f ? upperRate : NAN,
+                         std::fabs(lowerRate) < 249.5f ? lowerRate : NAN, now);
+    if (hinge.referenced) rawAngle = hinge.angle;
+    if (hadReference && !hinge.referenced) {
+      imuCal = "uncalibrated";
+      hingeReferenceLost = true;
+      Serial.println("IMU hinge reference lost: missing frame, saturated gyro, or sample gap; retry z");
+    }
+  } else {
+    rawAngle = gravitySeparation(packet.imu[0], packet.imu[1]);
+    angle = zeroedGravityAngle(rawAngle, zero);
+  }
   packet.imuCal = imuCal;
   packet.fsrCal = fsrCal;
   packet.progress = progress;
   if (cfg::adc == cfg::disabled) packet.diagnostic = "Confirm and select the FSR ADC path";
-  const float angle = zeroedGravityAngle(gravitySeparation(packet.imu[0], packet.imu[1]), zero);
+  if (hingeReferenceLost) packet.diagnostic = "Hinge reference lost. Hold straight and still, then send z.";
   if (std::isfinite(angle)) {
     filteredAngle = matchedSmoothing(std::isfinite(filteredAngle) ? filteredAngle : 0.0f,
                                      angle, .55f, elapsedMs);
-    packet.angle = filteredAngle;
+    packet.angle = KNEECARE_HINGE_GYRO ? angle : filteredAngle;
     const bool above = filteredAngle > cfg::alertMax - (alertActive ? 3 : 0);
     if (above && !alertActive && cfg::vibration && (!lastBuzz || now - lastBuzz >= 3000)) {
       digitalWrite(motorPin, HIGH);
@@ -496,11 +575,14 @@ void loop() {
     filteredAngle = NAN;
     alertActive = false;
   }
-  const Snapshot snapshot{packet, millis()};
+  const Snapshot snapshot{packet, millis(), showHingeRates, rawAngle,
+                          KNEECARE_HINGE_GYRO ? (hinge.referenced ? 0.0f : NAN) : zero};
   if (snapshots) xQueueOverwrite(snapshots, &snapshot);
   static unsigned long lastLog = 0;
   if (now - lastLog >= 1000) {
     lastLog = now;
+    if (showHingeRates) Serial.printf("Hinge gyro deg/s: 0x68=%+.3f 0x69=%+.3f lower-upper=%+.3f\n",
+                                     upperRate, lowerRate, lowerRate - upperRate);
     logSensors(packet);
   }
 }
